@@ -17,8 +17,10 @@ choice by the user, as inadequate testing has been performed on the new 'updater
 Nothing in this file is a prompt to tag. When to release is his decision, made when he judges
 the testing adequate (see "Testing before a release").
 
-This file describes a workflow that **has not yet run on GitHub in this form**. Its scripts are
-tested; its steps are not. The first real run may show something to fix; correct this file then.
+The **beta** has run on GitHub in this form: run 44297034900 (2026-11-18, commit `89e71ed`)
+built the three planners, published them with `update.json` to the `beta` pre-release, and its
+check of the published release passed. A **release** (a tag) has not yet run in this form: the
+first may show something to fix; correct this file then.
 
 ## Where things happen
 
@@ -35,7 +37,7 @@ tested; its steps are not. The first real run may show something to fix; correct
 | | By hand, by the owner, on the Linux box | Automated, on GitHub, after his action |
 |---|---|---|
 | A release | pushes `main`; waits for CI; **pushes the tag** | the three builds, their checks, the packaging, the release notes, the release, `update.json`, the check of what was published, the commit of `RELEASE_NOTES.md` |
-| A beta | pushes `main`; **moves the tag `beta` and pushes it** | the same, published under the tag `beta` as a pre-release; no commit to the repository |
+| A beta | pushes `main`; **Run workflow with the channel `beta`** (no tag) | the same, built from the head of `main`, published to the `beta` pre-release; no commit to the repository |
 | Tests | the checks before and after, below | CI on each push |
 
 ## Prerequisites
@@ -197,32 +199,37 @@ Expect "Update Found: a development build to 0.0.2"; a release planner says "0.0
 
 ### By hand, on the Linux box
 
-1. `main` pushed, CI green on it, and it is a later commit than the last release.
-2. On that commit:
+1. `main` pushed, and CI green on it. The beta is built from the head of `main` at the moment
+   the run starts, so push first.
 
    ```
    git fetch buzz && git status -sb
    ```
 
-3. The tag `beta`, moved to it, and its push. **This is the action that makes the beta.**
+2. Start the run. **This is the action that makes the beta.** No tag is made, moved or pushed.
 
    ```
-   git tag -f beta
-   git push -f buzz beta
+   gh workflow run "release builds" -f channel=beta
    ```
 
-   `-f` because the tag is one rolling tag: it is taken from the last beta's commit and put on
-   this one. Only the owner moves it.
+   or, on GitHub: Actions > release builds > Run workflow > channel `beta` > Run workflow.
 
-### Automated, on GitHub, started by that push
+3. Wait about an hour (`gh run list --workflow "release builds" --limit 3` shows it).
 
-The same five jobs with the same commands, with these differences: `what.sh` answers "a beta
-after release 0.0.2"; the builds are told they are the beta channel's; the downloads' names carry
-the commit; `gh release create beta --prerelease --verify-tag` attaches them to the tag as a
-**pre-release**, or `gh release upload beta` puts them beside the last beta's, whose files are
-removed once the new `update.json` is up; the notes are on the release's page only - **nothing is
-committed to the repository**. The workflow neither makes nor moves the tag, and names no commit
-to GitHub: it publishes to the tag that started it.
+Re-running a failed beta run (Re-run failed jobs) uses the workflow file of the commit it first
+ran on; after a fix to the workflow, start a new run instead.
+
+### Automated, on GitHub, started by that run
+
+The same five jobs with the same commands, with these differences: `what.sh` answers "a beta"
+with the last release's version and the commit; the `what` job asks GitHub for the pre-release
+named `beta` if there is none (`gh release create beta --prerelease`, nothing attached), before
+anything is built; the builds are told they are the beta channel's; the downloads' names carry
+the commit; `publish` puts the six files into that pre-release by name with `gh release upload
+beta --clobber`, then `update.json`, sets the notes, and removes the last beta's files; the notes
+are on the release's page only - **nothing is committed to the repository**. The workflow names
+no commit to GitHub and makes and moves no tag: GitHub keeps a tag `beta` for the pre-release,
+which it made itself.
 
 ### By hand afterwards, on the Linux box
 
@@ -231,9 +238,12 @@ gh release view beta --json assets,isPrerelease --jq '.isPrerelease, (.assets[].
 ./target/debug/planner                                          # HELP > Check for BETA Updates
 ```
 
+Seven files are expected: the four downloads, `SHA256SUMS.txt`, `RELEASE_NOTES.md` and
+`update.json`.
+
 ## A build to look at, and no release
 
-By hand: Actions > release builds > Run workflow. Automated: the
+By hand: Actions > release builds > Run workflow, with the channel left at `none`. Automated: the
 three builds, kept as the run's artifacts. Nothing is published, and each planner calls itself a
 development build.
 
@@ -253,8 +263,7 @@ development build.
 
 - Start a release or a beta any way but the owner doing it himself.
 - Add a schedule, or any trigger that releases without him, to the workflow.
-- Let anything but the owner move the tag `beta`: the workflow does not, and may not.
-- Start a beta from Run workflow: that only makes a build to look at.
+- Move or push a tag `beta`: GitHub keeps it for the pre-release, and nobody moves it.
 - Move or reuse a release tag once its release is published.
 - Edit `RELEASE_NOTES.md` or `update.json` by hand: the workflow writes both.
 

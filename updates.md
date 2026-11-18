@@ -6,7 +6,7 @@ by his own action** - the check, the
 install in place, the Debian package's download, the beta channel and the release workflow that
 feeds them. Sections 1 to 9 are the plan as it was agreed and what was tested before it was
 written; **section 10 is what was built, how to release with it, and what is proven where.** The
-one part not yet run is the workflow on GitHub itself, which waits for the owner's push.
+beta has run on GitHub and is published (2026-11-18); a release from a tag has not yet run.
 
 It began as the owner's bug of 2026-11-18: HELP's "Check for Updates" and "Check for BETA
 Updates" worked in the C# and here said only "Sorry, Updates aren't implemented yet" (his own word
@@ -419,14 +419,16 @@ The steps, the checks afterwards and what to do when a run fails are in
    not against this one, asked of the OSV database for every crate whose version changed, and
    the dependency changes between the two `Cargo.lock` files. They head the release's page, are
    attached as `RELEASE_NOTES.md`, and are committed to `main` in that file.
-2. **The beta**: the owner moves the tag `beta` to the commit and pushes it (`git tag -f beta`,
-   `git push -f buzz beta`). The same three builds are attached to that tag as a pre-release,
-   their names carrying the commit, the manifest replaced after they are up and the previous
-   beta's files removed after that. Nothing makes a beta by itself, and the workflow neither makes
-   nor moves a tag: the first beta run, started from Run workflow on 2026-11-18, built all three
-   planners and was refused its release by GitHub twice ("HTTP 403: Resource not accessible by
-   integration") for asking for one at a named commit.
-3. **A build to look at**: Run workflow, as before. It is kept as the run's
+2. **The beta**: the owner runs the workflow by hand with the channel `beta`
+   (`gh workflow run "release builds" -f channel=beta`); it builds the head of `main` and needs no
+   tag. The same three builds go into the one pre-release named `beta`, their names carrying the
+   commit, the manifest replaced after they are up and the previous beta's files removed after
+   that. Nothing makes a beta by itself, and the workflow neither makes nor moves a tag. The first
+   beta run (2026-11-18) was refused its release by GitHub twice ("HTTP 403: Resource not
+   accessible by integration") for asking for one at a named commit; the second failed in
+   `publish` on a folder named like one of the repository's; the third, run 44297034900 on
+   `89e71ed`, published the beta and its check of the published release passed.
+3. **A build to look at**: Run workflow with the channel `none`. It is kept as the run's
    artifacts and calls itself a development build.
 
 The planners released before this, `v0_0_0` and `v0_0_1`, have no updater: their users fetch the
@@ -457,8 +459,10 @@ the window and the dialogs themselves, which `help.gui` and `help.rs`'s tests co
 The planners here were debug builds stamped by hand; the workflow's are release builds stamped
 by `what.sh`, and on macOS universal ones.
 
-Not yet run: the release workflow on GitHub - the stamped builds, the manifest's upload, the
-check of the published release, the beta. Its scripts are tested here; the workflow's
-own steps are first exercised by the first tag or beta run after the owner pushes. Nor, still,
+The beta has run on GitHub: run 44297034900 (2026-11-18, `89e71ed`) built the three stamped
+planners, published them with `update.json` to the `beta` pre-release, and `manifest.py verify`
+fetched each back and found it as the manifest says. Not yet run: a release from a tag - its
+notes against the last release, `--latest`, and the commit of `RELEASE_NOTES.md` to `main` - and
+a planner updating itself from the published beta rather than from this machine. Nor, still,
 the updated planner started from Finder on a Mac, an Intel Mac, or a Windows folder Defender
 watches (section 8).
