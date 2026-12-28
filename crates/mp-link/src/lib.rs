@@ -207,6 +207,11 @@ pub const RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 /// How often, while waiting between tries, the thread looks for a close.
 const RECONNECT_POLL: Duration = Duration::from_millis(50);
 
+/// How long [`Link::close`] waits for the link thread before detaching it: longer than a normal
+/// read pass (`DEFAULT_READ_TIMEOUT`, 100 ms) so recordings flush and healthy ports close
+/// cleanly, while keeping callers safe from a kernel-stalled serial `close(fd)` or TCP connect.
+pub const CLOSE_WAIT: Duration = Duration::from_millis(500);
+
 /// How the link should behave.
 #[derive(Debug, Clone)]
 pub struct LinkConfig {
@@ -1458,16 +1463,43 @@ impl Link {
             .unwrap_or_else(|_| self.description.clone())
     }
 
-    /// Stops the link thread and waits for it.
+    /// Stops the link thread and waits for it up to [`CLOSE_WAIT`].
+    ///
+    /// A healthy link stops within its read timeout (100 ms), flushing its recording and closing
+    /// its transport before this returns. A link thread wedged inside a blocking OS call (e.g. a
+    /// Linux `cdc_acm` `close(fd)` waiting on an unresponsive USB-CDC peer, or a TCP connect
+    /// timeout during reconnection) is detached after [`CLOSE_WAIT`] rather than hanging the
+    /// caller indefinitely.
     pub fn close(&mut self) {
         self.shared.running.store(false, Ordering::Release);
+        self.shared.reconnecting.store(false, Ordering::Release);
         if let Some(thread) = self.thread.take() {
             // On a web page's main thread nothing may wait (`mp_os::may_block`): the thread, told
             // to stop, ends on its own at its next read.
-            if mp_os::may_block() {
+            let deadline = Instant::now()
+                + if mp_os::may_block() {
+                    CLOSE_WAIT
+                } else {
+                    Duration::ZERO
+                };
+            while !thread.is_finished() && Instant::now() < deadline {
+                wasm_thread::sleep(Duration::from_millis(2));
+            }
+            if thread.is_finished() {
                 let _ = thread.join();
             }
         }
+    }
+
+    /// Signals the link thread to stop and detaches it without waiting.
+    ///
+    /// Used by the GUI thread so disconnecting from an errant USB/UART or a stalled reconnect
+    /// never blocks a frame from refreshing. The link thread still finishes its current I/O pass,
+    /// flushes its recording, closes the transport, and exits in the background.
+    pub fn stop_nonblocking(&mut self) {
+        self.shared.running.store(false, Ordering::Release);
+        self.shared.reconnecting.store(false, Ordering::Release);
+        let _ = self.thread.take();
     }
 }
 
@@ -1632,7 +1664,11 @@ fn reopen_transport(
         }
         shared.reconnect_attempts.fetch_add(1, Ordering::AcqRel);
         match open() {
-            Ok(fresh) => {
+            Ok(mut fresh) => {
+                if !shared.running.load(Ordering::Acquire) {
+                    fresh.close();
+                    return give_up(shared);
+                }
                 *transport = fresh;
                 if let Ok(mut description) = shared.description.os_lock() {
                     *description = transport.description().to_owned();

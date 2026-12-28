@@ -276,4 +276,91 @@ mod pty {
         drop(port);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A non-responsive UART (nobody reading the peer end, as on an ESP32-S3 USB-JTAG/CDC whose
+    /// firmware isn't draining USB-CDC RX): once the kernel TX buffer fills, `write_all` times out
+    /// without marking the still-plugged-in port closed, and `close()` flushes the stuck TX bytes
+    /// rather than stalling in kernel `tty_wait_until_sent`.
+    #[test]
+    fn a_non_responsive_serial_port_does_not_drop_or_stall_close() {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("non-responsive-{}", mp_os::process_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("usb-Espressif_USB_JTAG_serial_debug_unit_48:CA:43:38:99:B8-if00");
+        let url = format!("serial:{}:115200", link.display());
+
+        let Some((_master_unread, device)) = board() else {
+            return;
+        };
+        plug_in(&link, &device);
+        let mut port = mp_transport::open(&url).unwrap();
+        // Short timeout so filling the kernel PTY buffer hits backpressure quickly.
+        port.set_read_timeout(Duration::from_millis(25)).unwrap();
+
+        // Write until the unread PTY buffer backs up and write_all times out.
+        let chunk = [0xFDu8; 512];
+        let mut timed_out = false;
+        for _ in 0..512 {
+            match port.write_all(&chunk) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    timed_out = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected write error on live unread PTY: {e:?}"),
+            }
+        }
+        assert!(
+            timed_out,
+            "writing to an unread PTY should eventually hit write backpressure"
+        );
+        assert!(
+            port.is_open(),
+            "a write timeout on a non-responsive UART must not mark the port closed"
+        );
+
+        let started = std::time::Instant::now();
+        port.close();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "closing a serial port with undrained TX bytes must not stall (took {:?})",
+            started.elapsed()
+        );
+        assert!(!port.is_open());
+
+        drop(port);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `reopen_transport()` calls `transport.close()` and then opens the same URL BEFORE dropping
+    /// the old `Box<dyn Transport>`. `SerialTransport::close()` must release the OS handle
+    /// (`TIOCEXCL` + `flock`) immediately so reopening the same port does not fail with EBUSY.
+    #[test]
+    fn closing_a_serial_transport_releases_the_port_for_immediate_reopen() {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("close-reopen-{}", mp_os::process_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("usb-Espressif_USB_JTAG_serial_debug_unit_48:CA:43:38:99:B8-if00");
+        let url = format!("serial:{}:115200", link.display());
+
+        let Some((mut master, device)) = board() else {
+            return;
+        };
+        plug_in(&link, &device);
+        let mut old_port = mp_transport::open(&url).unwrap();
+
+        // Keep `old_port` alive across `close()` + reopen, matching `reopen_transport()`.
+        old_port.close();
+        let mut reopened = mp_transport::open(&url)
+            .expect("reopening the same serial port after close() must not self-lockout");
+        master.write_all(b"back!").unwrap();
+        assert_eq!(
+            read_exactly(reopened.as_mut(), 5, Duration::from_secs(5)),
+            b"back!"
+        );
+
+        drop(reopened);
+        drop(old_port);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

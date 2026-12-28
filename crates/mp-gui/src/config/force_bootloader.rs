@@ -350,6 +350,7 @@ impl MissionPlanner {
             |url| Link::connect(url, mp_link::LinkConfig::default()).ok(),
         );
         if let Some(telemetry) = opened {
+            self.telemetry.disconnect_nonblocking();
             self.telemetry = telemetry;
             // `Open(false)`: no parameter list, and no mission - reading it on connect is
             // `doConnect`'s (`loadwpsonconnect`), not `Open`'s.
@@ -376,6 +377,7 @@ impl MissionPlanner {
             // not every frame of every screen.
             let view = self.telemetry.view();
             if force.tick(&mut self.telemetry, &view, now) == Some(ForceEnd::Failed) {
+                self.telemetry.disconnect_nonblocking();
                 self.telemetry = Telemetry::idle();
                 let key = crate::setup::Key::of(&self.telemetry.view());
                 self.setup_list.rekey(key);

@@ -1,0 +1,62 @@
+# Connecting to and disconnecting from an errant, non-responsive USB/UART must never freeze the
+# GUI or thrash into a reconnect loop (the owner's StampFly ESP32 bug report, 2026-12-28).
+#
+# The claim: against a live Linux PTY whose master end never reads or sends a byte (named with a
+# colon-bearing Espressif by-id path), the link opens cleanly without tripping into `reconnecting`,
+# the GUI keeps refreshing and switching screens across heartbeat ticks, DISCONNECT returns
+# immediately without hanging, and clicking CONNECT opens the same port again without self-lockout.
+#
+# No external link needed. Run as:
+#   tools/gui-headless.sh errant-uart
+
+env XDG_DATA_HOME $WORK
+env TMPDIR $WORK
+env MP_SETTINGS $WORK/settings.conf
+linux: setup python3 tests/gui/errant-uart.py --work $WORK
+windows: setup mkdir -p "$WORK/MissionPlannerRust" && printf '<?xml version="1.0" encoding="utf-8"?><Config></Config>' > "$WORK/MissionPlannerRust/config.xml"
+macos: setup mkdir -p "$WORK/MissionPlannerRust" && printf '<?xml version="1.0" encoding="utf-8"?><Config></Config>' > "$WORK/MissionPlannerRust/config.xml"
+
+screen fly
+window 1600x1200
+budget 12
+
+expect screen fly
+linux: expect link.port ~ usb-Espressif_USB_JTAG_serial_debug_unit_48:CA:43:38:99:B8-if00
+linux: expect link.button DISCONNECT
+linux: expect link.reconnecting false
+linux: expect link.reconnect.attempts 0
+
+# While connected to the silent UART, the GUI stays live and refreshes across screens.
+linux: click tab-plan
+linux: expect screen plan
+linux: click tab-fly
+linux: expect screen fly
+linux: expect link.reconnecting false
+linux: expect link.reconnect.attempts 0
+
+# Disconnect must be immediate and non-blocking, releasing the exclusive serial handle.
+linux: click main-connect
+linux: expect link.button CONNECT
+linux: expect status disconnected
+
+# Re-open the exact same non-responsive UART via CONNECT (background open_link + no self-lockout).
+linux: click main-connect
+linux: expect link.button DISCONNECT
+linux: expect status ~ connected to serial:
+linux: expect link.reconnecting false
+linux: expect link.reconnect.attempts 0
+
+# Keep interacting with the GUI while connected across heartbeat ticks.
+linux: click tab-setup
+linux: expect screen setup
+linux: click tab-fly
+linux: expect screen fly
+linux: expect link.reconnecting false
+linux: expect link.reconnect.attempts 0
+
+# Disconnect cleanly a second time and confirm the GUI keeps refreshing immediately.
+linux: click main-connect
+linux: expect link.button CONNECT
+linux: expect status disconnected
+linux: click tab-plan
+linux: expect screen plan

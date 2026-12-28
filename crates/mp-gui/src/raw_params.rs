@@ -1071,6 +1071,7 @@ impl MissionPlanner {
             // C#: GCSViews/ConfigurationView/ConfigRawParams.cs:991-995
             Some(ResetProgress::Close) => {
                 self.raw_params.reset = None;
+                self.telemetry.disconnect_nonblocking();
                 self.telemetry = Telemetry::idle();
                 self.mission_requested = false;
                 self.params_requested = false;

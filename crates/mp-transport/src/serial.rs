@@ -185,7 +185,10 @@ fn device_node(_name: &str) -> Option<String> {
 /// An open serial port.
 #[cfg(not(target_family = "wasm"))]
 pub struct SerialTransport {
-    port: Box<dyn serialport::SerialPort>,
+    /// Held in an `Option` so [`Transport::close`] releases the OS file descriptor (and its
+    /// `TIOCEXCL`/`flock` or Windows COM handle) immediately, allowing [`mp_link`]'s reconnect
+    /// loop to open the same device without colliding with our own handle.
+    port: Option<Box<dyn serialport::SerialPort>>,
     name: String,
     baud: u32,
     /// `serial:<path>:<baud>`, kept ready for [`Transport::description`].
@@ -232,7 +235,7 @@ impl SerialTransport {
                 )
             })?;
         Ok(Self {
-            port,
+            port: Some(port),
             name: path.to_owned(),
             baud,
             description: describe(path, baud),
@@ -240,16 +243,21 @@ impl SerialTransport {
         })
     }
 
+    fn closed_error() -> io::Error {
+        io::Error::new(io::ErrorKind::NotConnected, "serial port closed")
+    }
+
     /// Toggles DTR, which is how ArduPilot boards are pushed into the bootloader.
     pub fn set_dtr(&mut self, level: bool) -> io::Result<()> {
-        self.port
-            .write_data_terminal_ready(level)
+        let port = self.port.as_mut().ok_or_else(Self::closed_error)?;
+        port.write_data_terminal_ready(level)
             .map_err(io::Error::other)
     }
 
     /// Changes baud rate on an open port, used by the SiK radio configurator.
     pub fn set_baud(&mut self, baud: u32) -> io::Result<()> {
-        self.port.set_baud_rate(baud).map_err(io::Error::other)?;
+        let port = self.port.as_mut().ok_or_else(Self::closed_error)?;
+        port.set_baud_rate(baud).map_err(io::Error::other)?;
         self.baud = baud;
         self.description = describe(&self.name, baud);
         Ok(())
@@ -257,9 +265,20 @@ impl SerialTransport {
 }
 
 #[cfg(not(target_family = "wasm"))]
+impl Drop for SerialTransport {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
 impl Transport for SerialTransport {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self.port.read(buf) {
+        let Some(port) = self.port.as_mut() else {
+            self.open = false;
+            return Err(Self::closed_error());
+        };
+        match port.read(buf) {
             Ok(n) => Ok(n),
             Err(e) if e.kind() == io::ErrorKind::TimedOut => Ok(0),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(0),
@@ -273,8 +292,21 @@ impl Transport for SerialTransport {
     }
 
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
-        self.port.write_all(buf).inspect_err(|_| {
+        let Some(port) = self.port.as_mut() else {
             self.open = false;
+            return Err(Self::closed_error());
+        };
+        port.write_all(buf).inspect_err(|e| {
+            // A write timeout on an unresponsive UART (e.g. a USB-CDC peer whose OUT FIFO is
+            // full because nothing on the board is reading) is backpressure, not a vanished
+            // cable: keep the port open so we do not thrash into a reconnect loop. Real unplugs
+            // report BrokenPipe / EIO / ENODEV and still close the port.
+            if !matches!(
+                e.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) {
+                self.open = false;
+            }
         })
     }
 
@@ -287,11 +319,21 @@ impl Transport for SerialTransport {
     }
 
     fn set_read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
-        self.port.set_timeout(timeout).map_err(io::Error::other)
+        let port = self.port.as_mut().ok_or_else(Self::closed_error)?;
+        port.set_timeout(timeout).map_err(io::Error::other)
     }
 
     fn close(&mut self) {
         self.open = false;
+        if let Some(port) = self.port.take() {
+            // Discard any unsent bytes before closing the OS handle: on Linux `cdc_acm`,
+            // `close(fd)` otherwise stalls inside `tty_wait_until_sent` when an unresponsive
+            // USB-CDC peer is not draining TX. Dropping `port` also releases `TIOCEXCL` /
+            // `flock(LOCK_EX)` (and the Windows COM handle) immediately so reconnect can open
+            // the same device.
+            let _ = port.clear(serialport::ClearBuffer::All);
+            drop(port);
+        }
     }
 }
 

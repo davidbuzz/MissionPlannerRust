@@ -403,8 +403,23 @@ impl Screen {
     }
 }
 
+/// An in-flight background [`Telemetry::connect`] started by [`MissionPlanner::open_link`].
+///
+/// Running `mp_transport::open` off the GPUI UI thread ensures an errant USB/UART driver or a
+/// stalling TCP connect never blocks the window from refreshing, and lets the user cancel at any
+/// time by clicking DISCONNECT.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+struct PendingConnect {
+    generation: u64,
+    url: String,
+    blind: bool,
+    done: std::sync::mpsc::Receiver<Telemetry>,
+}
+
 struct MissionPlanner {
     telemetry: Telemetry,
+    pending_connect: Option<PendingConnect>,
+    connect_generation: u64,
     map: std::rc::Rc<std::cell::RefCell<MapViewport>>,
     /// Whether to read the mission automatically once a vehicle appears.
     ///
@@ -935,6 +950,8 @@ impl MissionPlanner {
         let warnings = warnings::WarningEngine::start(&persisted);
         let mut this = Self {
             telemetry,
+            pending_connect: None,
+            connect_generation: 0,
             map: std::rc::Rc::new(std::cell::RefCell::new(map)),
             // `loadwpsonconnect`, the Planner page's Load Waypoints on connect.
             // `// C#: MainV2.cs:1752-1761`
@@ -1405,7 +1422,8 @@ impl MissionPlanner {
         view: &TelemetryView,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let connected = view.connected && !view.target.starts_with("file:");
+        let connected =
+            (view.connected && !view.target.starts_with("file:")) || self.pending_connect.is_some();
         let port = self.connect_box.port.clone();
         let baud_on = connect::baud_enabled(&port) && !connected;
         let mut strip = div().flex().items_center().gap_2();
@@ -1439,7 +1457,7 @@ impl MissionPlanner {
                     // `CMB_serialport_Click`: the list filled afresh, the old choice kept if
                     // it is still there.
                     // `// C#: MainV2.cs:1285-1292`
-                    if this.telemetry.view().connected {
+                    if this.telemetry.view().connected || this.pending_connect.is_some() {
                         return;
                     }
                     let serial: Vec<String> = mp_transport::list_ports()
@@ -1584,7 +1602,8 @@ impl MissionPlanner {
     /// `// C#: MainV2.cs:1848-1887`
     fn connect_clicked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let view = self.telemetry.view();
-        let connected = view.connected && !view.target.starts_with("file:");
+        let connected =
+            (view.connected && !view.target.starts_with("file:")) || self.pending_connect.is_some();
         let groundspeed = view
             .state
             .as_deref()
@@ -1605,6 +1624,9 @@ impl MissionPlanner {
     /// `MenuConnect_Click` saves them.
     /// `// C#: MainV2.cs:1391-1449, 1851-1852`
     fn do_disconnect(&mut self) {
+        self.pending_connect = None;
+        self.connect_generation = self.connect_generation.wrapping_add(1);
+        self.telemetry.disconnect_nonblocking();
         self.telemetry = Telemetry::idle();
         self.mission_requested = false;
         self.params_requested = false;
@@ -1656,12 +1678,59 @@ impl MissionPlanner {
 
     /// The link opened and, as `MenuConnect_Click` then does, the settings saved: the box's
     /// port and baud, a network kind's answers under its keys.
+    ///
+    /// On native builds the open runs on a background thread so a stalling USB/UART driver or
+    /// unreachable TCP host never blocks the GPUI thread from refreshing.
     /// `// C#: MainV2.cs:1848-1854; ExtLibs/Comms/CommsTCPSerial.cs:142-143`
     fn open_link(&mut self, url: &str) {
-        self.telemetry = Telemetry::connect(url, self.planner.gcssysid());
+        self.pending_connect = None;
+        self.connect_generation = self.connect_generation.wrapping_add(1);
+        self.telemetry.disconnect_nonblocking();
+        self.telemetry = Telemetry::idle();
+        let blind = std::mem::take(&mut self.blind_connect);
+        let gcs_sysid = self.planner.gcssysid();
+        #[cfg(target_family = "wasm")]
+        {
+            let telemetry = Telemetry::connect(url, gcs_sysid);
+            self.finish_open_link(url, blind, telemetry);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.file_status = Some(format!("connecting to {url}..."));
+            let url_owned = url.to_owned();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let spawned = wasm_thread::Builder::new()
+                .name("mp-connect".to_owned())
+                .spawn(move || {
+                    let telemetry = Telemetry::connect(&url_owned, gcs_sysid);
+                    // If the user cancelled while opening, `rx` is gone and `send` returns the
+                    // telemetry so its link stops here off the UI thread.
+                    if let Err(mut dropped) = tx.send(telemetry) {
+                        dropped.0.disconnect_nonblocking();
+                    }
+                    mp_os::wake();
+                });
+            if spawned.is_ok() {
+                self.pending_connect = Some(PendingConnect {
+                    generation: self.connect_generation,
+                    url: url.to_owned(),
+                    blind,
+                    done: rx,
+                });
+            } else {
+                let telemetry = Telemetry::connect(url, gcs_sysid);
+                self.finish_open_link(url, blind, telemetry);
+            }
+        }
+    }
+
+    /// Installs the result of an [`open_link`] call once its transport open has finished.
+    fn finish_open_link(&mut self, url: &str, blind: bool, telemetry: Telemetry) {
+        self.telemetry.disconnect_nonblocking();
+        self.telemetry = telemetry;
         self.mission_requested = false;
         // `Open(false)`, Ctrl+T's: no `getParamList` - as if already asked for.
-        self.params_requested = std::mem::take(&mut self.blind_connect);
+        self.params_requested = blind;
         if let Some(err) = self.telemetry.error() {
             self.file_status = Some(format!("could not open {url}: {err}"));
         } else {
@@ -1670,6 +1739,35 @@ impl MissionPlanner {
             self.remember();
         }
         self.save_config(settings::SaveEvent::Connect);
+    }
+
+    /// Picks up a finished background [`open_link`] without blocking the frame.
+    fn poll_pending_connect(&mut self) {
+        let Some(pending) = &self.pending_connect else {
+            return;
+        };
+        match pending.done.try_recv() {
+            Ok(mut telemetry) => {
+                let Some(pending) = self.pending_connect.take() else {
+                    telemetry.disconnect_nonblocking();
+                    return;
+                };
+                if pending.generation == self.connect_generation {
+                    self.finish_open_link(&pending.url, pending.blind, telemetry);
+                } else {
+                    telemetry.disconnect_nonblocking();
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                repaint::in_flight();
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                if let Some(pending) = self.pending_connect.take() {
+                    self.file_status =
+                        Some(format!("could not open {}: connect aborted", pending.url));
+                }
+            }
+        }
     }
 
     /// `lnk_kml_LinkClicked`: `Process.Start("http://127.0.0.1:56781/network.kml")`, the desktop's
@@ -3238,6 +3336,7 @@ impl Render for MissionPlanner {
         // root, less the facts' own work: storm.rs. Under MP_FRAMES, each screen's: frametimes.rs.
         storm::frame_started();
         frametimes::begin(self.screen.label());
+        self.poll_pending_connect();
         let view = self.telemetry.view();
         frametimes::showing(
             view.state
@@ -3801,7 +3900,10 @@ impl Render for MissionPlanner {
                     Some(Err(why)) => format!("failed: {why}"),
                 },
             );
-                        connect::record_facts(&self.connect_box, view.connected);
+            connect::record_facts(
+                &self.connect_box,
+                view.connected || self.pending_connect.is_some(),
+            );
             // The important controls of this screen that are not wholly on screen - the owner's
             // self-test of 2026-10-03, read by every GUI run (`layout_guard`).
             layout_guard::record_facts(layout_guard::important_now(
@@ -4223,7 +4325,9 @@ impl Render for MissionPlanner {
             }
         }
 
-        let (status, status_colour) = if let Some(err) = self.telemetry.error() {
+        let (status, status_colour) = if let Some(pending) = &self.pending_connect {
+            (format!("{}  -  connecting...", pending.url), theme::WARN)
+        } else if let Some(err) = self.telemetry.error() {
             (format!("link failed: {err}"), theme::ALERT)
         } else if !view.connected && view.target.is_empty() {
             (

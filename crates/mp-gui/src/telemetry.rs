@@ -553,6 +553,17 @@ impl Telemetry {
         }
     }
 
+    /// Stops any open link without blocking the calling UI thread.
+    ///
+    /// The link thread still finishes its current I/O pass, flushes its recording, and closes its
+    /// transport in the background so an errant USB/UART driver stalling in `close(fd)` or a
+    /// stalled reconnect can never freeze GUI rendering.
+    pub fn disconnect_nonblocking(&mut self) {
+        if let Some(mut link) = self.link.take() {
+            link.stop_nonblocking();
+        }
+    }
+
     /// Where this session is being recorded, if it is.
     ///
     /// Shown on screen, because the link reports a failed recording to stderr and carries on -

@@ -2793,6 +2793,7 @@ impl MissionPlanner {
         if self.extra.sikradio.held.is_none() {
             if self.telemetry.is_open() {
                 // `MainV2.comPort.Close()`, which shows no screen again.
+                self.telemetry.disconnect_nonblocking();
                 self.telemetry = Telemetry::idle();
                 self.params_requested = false;
                 self.mission_requested = false;

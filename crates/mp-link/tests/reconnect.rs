@@ -197,3 +197,159 @@ fn closing_a_reconnecting_link_does_not_wait_for_the_next_try() {
     assert!(!link.reconnecting(), "a closed link is not reconnecting");
     assert!(attempts.load(Ordering::Acquire) >= 1);
 }
+
+/// A mock transport behaving like an errant, non-responsive USB/UART (such as an ESP32-S3
+/// USB-JTAG/CDC whose firmware isn't draining RX): reads always time out with zero bytes, the
+/// first write fits in the USB OUT FIFO and every later write hits `TimedOut` without dropping
+/// the port, and closing the OS handle stalls for `close_stall` (as Linux `cdc_acm`'s
+/// `tty_wait_until_sent` can).
+struct NonResponsiveUart {
+    open: bool,
+    writes: u32,
+    fail_read_after: Option<u32>,
+    reads: u32,
+    close_stall: Duration,
+    timed_out_writes: Arc<AtomicU32>,
+}
+
+impl Transport for NonResponsiveUart {
+    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        self.reads += 1;
+        if self.fail_read_after.is_some_and(|n| self.reads >= n) {
+            self.open = false;
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "usb vanished"));
+        }
+        wasm_thread::sleep(Duration::from_millis(15));
+        Ok(0)
+    }
+
+    fn write_all(&mut self, _buf: &[u8]) -> io::Result<()> {
+        self.writes += 1;
+        if self.writes == 1 {
+            return Ok(());
+        }
+        // Backpressure on an unresponsive UART: write times out, cable is still connected.
+        self.timed_out_writes.fetch_add(1, Ordering::AcqRel);
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "uart tx buffer full",
+        ))
+    }
+
+    fn description(&self) -> &'static str {
+        "serial:/dev/ttyACM0:115200"
+    }
+
+    fn is_open(&self) -> bool {
+        self.open
+    }
+
+    fn set_read_timeout(&mut self, _timeout: Duration) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn close(&mut self) {
+        self.open = false;
+        if !self.close_stall.is_zero() {
+            wasm_thread::sleep(self.close_stall);
+        }
+    }
+}
+
+impl Drop for NonResponsiveUart {
+    fn drop(&mut self) {
+        if self.open && !self.close_stall.is_zero() {
+            wasm_thread::sleep(self.close_stall);
+        }
+    }
+}
+
+#[test]
+fn a_non_responsive_uart_stays_open_and_disconnects_without_blocking() {
+    let timed_out_writes = Arc::new(AtomicU32::new(0));
+    let reopen_calls = Arc::new(AtomicU32::new(0));
+    let reopen_seen = Arc::clone(&reopen_calls);
+    let reopen: Reopen = Box::new(move || {
+        reopen_seen.fetch_add(1, Ordering::AcqRel);
+        Err(OpenError::io(
+            "opening again",
+            io::Error::other("device busy"),
+        ))
+    });
+    let uart = NonResponsiveUart {
+        open: true,
+        writes: 0,
+        fail_read_after: None,
+        reads: 0,
+        // Simulates a Linux cdc_acm close(fd) blocked for 3 s draining unsent bytes.
+        close_stall: Duration::from_secs(3),
+        timed_out_writes: Arc::clone(&timed_out_writes),
+    };
+    let config = LinkConfig {
+        send_heartbeat: true,
+        heartbeat_interval: Duration::from_millis(40),
+        record_path: None,
+        ..LinkConfig::default()
+    };
+    let mut link = Link::from_transport_reopening(Box::new(uart), config, Some(reopen));
+
+    // Wait until multiple heartbeats have hit write timeout against the silent UART.
+    assert!(
+        within(Duration::from_secs(2), || {
+            timed_out_writes.load(Ordering::Acquire) >= 3
+        }),
+        "expected repeated heartbeat write timeouts against the non-responsive UART"
+    );
+    assert!(link.is_running());
+    assert!(
+        !link.reconnecting(),
+        "write timeouts on a live silent UART must not trigger a reconnect loop"
+    );
+    assert_eq!(reopen_calls.load(Ordering::Acquire), 0);
+
+    // GUI disconnect path: must return immediately rather than waiting 3 s on close(fd).
+    let started = Instant::now();
+    link.stop_nonblocking();
+    drop(link);
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "non-blocking disconnect hung for {:?} on a 3 s stalled UART close",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn closing_a_link_stuck_in_reopen_or_close_does_not_hang() {
+    let timed_out_writes = Arc::new(AtomicU32::new(0));
+    let reopen: Reopen = Box::new(|| {
+        // Simulates a wedged USB open() or 5 s TCP connect timeout inside reopen_transport().
+        wasm_thread::sleep(Duration::from_secs(3));
+        Err(OpenError::io(
+            "opening again",
+            io::Error::new(io::ErrorKind::TimedOut, "stalled"),
+        ))
+    });
+    let uart = NonResponsiveUart {
+        open: true,
+        writes: 0,
+        fail_read_after: Some(1),
+        reads: 0,
+        close_stall: Duration::from_secs(3),
+        timed_out_writes,
+    };
+    let mut link = Link::from_transport_reopening(Box::new(uart), quiet(), Some(reopen));
+    // Give the link thread a moment to enter `close()` / `reopen_transport()`.
+    wasm_thread::sleep(Duration::from_millis(80));
+
+    // Even synchronous `close()` (used by `Drop`) must bound its wait at CLOSE_WAIT, not 3-6 s.
+    let started = Instant::now();
+    link.close();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < mp_link::CLOSE_WAIT + Duration::from_millis(500),
+        "Link::close() hung for {elapsed:?} instead of bounding at {:?}",
+        mp_link::CLOSE_WAIT
+    );
+    assert!(!link.is_running());
+    assert!(!link.reconnecting());
+}
