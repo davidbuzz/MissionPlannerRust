@@ -60,8 +60,13 @@
 //! * `SendAck`'s 20 ms between its two packets: both go to the link at once;
 //! * the vehicle's messages are the link's `STATUSTEXT` lines from this vehicle - the C#'s
 //!   `cs.messages` - read from the log the application keeps, which drops the oldest past its
-//!   size;
-//! * ZedGraph's zoom, pan and context menu on the chart.
+//!   size.
+//!
+//! The chart zooms, pans and has its context menu as `zedGraphControl1` has them at ZedGraph's
+//! defaults ([`crate::plotline::zedgraph`]). A zoom keeps the X and Y axes' steps of 10, which
+//! `setupgraph` set by hand, and picks the right axis's for its range; Set Scale to Default goes
+//! back to the axes `setupgraph` set, where ZedGraph's `ResetAutoScale` would fit the X and Y axes
+//! to the data - the one place this chart's automatic scaling is not ZedGraph's.
 
 // This module is internal to the binary; `pub` here documents intent rather than exporting API.
 #![allow(unreachable_pub)]
@@ -69,8 +74,10 @@
 use std::collections::VecDeque;
 
 use gpui::{AnyElement, Context, SharedString, Window, div, prelude::*, px, rgb};
+use mp_chart::zoom::{Plain, Settings};
 use mp_link::messages::LogMessage;
 use mp_mavlink_dialects::all::CompassmotStatus;
+use mp_mission::dotnet::general_f64;
 use mp_vehicle::VehicleId;
 
 use super::optional::{at, button, message_box};
@@ -78,6 +85,7 @@ use crate::MissionPlanner;
 use crate::config::accel_calibration::is_command_ack_line;
 use crate::config::servo_output::{ERROR_TITLE, Message};
 use crate::plan::elevation::Scale;
+use crate::plotline::zedgraph::{self, Chart, Hooks, Picture};
 use crate::setup::Key;
 use crate::telemetry::{Report, Telemetry, TelemetryView};
 use crate::ui::{panel, theme};
@@ -182,6 +190,9 @@ pub struct CompassMot {
     messages: VecDeque<Message>,
     /// What the button has sent: starts, and the `SendAck`s of a stop or a `Deactivate`.
     sent: [usize; 2],
+    /// `zedGraphControl1`'s zoom, pan and menu, at ZedGraph's defaults.
+    /// `// C#: GCSViews/ConfigurationView/ConfigCompassMot.Designer.cs:92-107`
+    chart: Chart<Plain>,
 }
 
 impl Default for CompassMot {
@@ -202,6 +213,7 @@ impl Default for CompassMot {
             drawn: true,
             messages: VecDeque::new(),
             sent: [0; 2],
+            chart: Chart::new(Settings::ZEDGRAPH),
         }
     }
 }
@@ -284,6 +296,53 @@ impl CompassMot {
                 (low.min(*y), high.max(*y))
             });
         Scale::pick(low, high, None)
+    }
+
+    /// The axes as `setupgraph` and `AxisChange` leave them, before any zoom: the X and Y axes
+    /// from 0 to 100, the right axis [`CompassMot::y2_axis`].
+    fn automatic(&self) -> Plain {
+        let y2 = self.y2_axis();
+        Plain {
+            x: (FIXED_AXIS.min, FIXED_AXIS.max),
+            y: vec![
+                mp_chart::Range {
+                    low: FIXED_AXIS.min,
+                    high: FIXED_AXIS.max,
+                },
+                mp_chart::Range {
+                    low: y2.min,
+                    high: y2.max,
+                },
+            ],
+        }
+    }
+
+    /// The X, Y and right axes the chart shows: `setupgraph`'s and the right axis `AxisChange`
+    /// picks, or, zoomed or panned, the ends the zoom set - the X and Y axes keeping the steps
+    /// `setupgraph` set by hand (`MajorStep = 10`, `MinorStep = 5`), the right axis's step picked
+    /// for its range as `PickScale` picks one for a scale whose `Min` and `Max` are set.
+    /// `// C#: GCSViews/ConfigurationView/ConfigCompassMot.cs:150-158;
+    /// ExtLibs/ZedGraph/ZedGraph/Scale.cs:2394-2449`
+    #[must_use]
+    pub fn axes(&self) -> (Scale, Scale, Scale) {
+        let Some(zoomed) = self.chart.control.zoom().current() else {
+            return (FIXED_AXIS, FIXED_AXIS, self.y2_axis());
+        };
+        let x = Scale {
+            min: zoomed.x.0,
+            max: zoomed.x.1,
+            ..FIXED_AXIS
+        };
+        let y = zoomed.y.first().map_or(FIXED_AXIS, |range| Scale {
+            min: range.low,
+            max: range.high,
+            ..FIXED_AXIS
+        });
+        let y2 = zoomed.y.get(1).map_or_else(
+            || self.y2_axis(),
+            |range| Scale::pick(0.0, 0.0, Some((range.low, range.high))),
+        );
+        (x, y, y2)
     }
 
     /// What the button has sent: starts and acks.
@@ -452,6 +511,7 @@ pub fn record_facts(page: &CompassMot) {
     record("config.compassmot.y2", format!("{}..{}", y2.min, y2.max));
     record("config.compassmot.starts", page.sent()[0]);
     record("config.compassmot.acks", page.sent()[1]);
+    page.chart.record_facts("config.compassmot.chart");
     record(
         "config.compassmot.message",
         page.message()
@@ -459,15 +519,17 @@ pub fn record_facts(page: &CompassMot) {
     );
 }
 
-/// The chart: the title, the legend, the three axes' titles and labels, and the curves.
-fn chart(page: &CompassMot) -> AnyElement {
+/// The chart: the title, the legend, the three axes' titles and labels, and the curves, its plot
+/// `zedGraphControl1`'s, zooming, panning and with its menu ([`crate::plotline::zedgraph`]).
+#[allow(clippy::too_many_lines)] // one element tree, drawn in the C#'s layers
+fn chart(page: &CompassMot, cx: &mut Context<MissionPlanner>) -> AnyElement {
     let (_, _, width, height) = CHART_AT;
     let (left, top, right, bottom) = MARGINS;
     let plot_width = width - left - right;
     let plot_height = height - top - bottom;
-    let y2 = page.y2_axis();
+    let (x_axis, y_axis, y2) = page.axes();
     #[allow(clippy::cast_possible_truncation)]
-    let across = |value: f64| FIXED_AXIS.fraction(value) as f32;
+    let across = |value: f64| x_axis.fraction(value) as f32;
     #[allow(clippy::cast_possible_truncation)]
     let up = |scale: &Scale, value: f64| scale.fraction(value) as f32;
     let text = |content: String, colour: u32| {
@@ -541,32 +603,33 @@ fn chart(page: &CompassMot) -> AnyElement {
                 .text_color(rgb(theme::TEXT))
                 .child(X_TITLE),
         );
-    for tic in FIXED_AXIS.tics() {
-        chart = chart
-            .child(
-                div()
-                    .absolute()
-                    .left(px(left + across(tic) * plot_width - 20.0))
-                    .w(px(40.0))
-                    .top(px(top + plot_height + 2.0))
-                    .flex()
-                    .justify_center()
-                    .text_xs()
-                    .text_color(rgb(theme::TEXT))
-                    .child(FIXED_AXIS.label(tic)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .w(px(left - 4.0))
-                    .top(px(top + (1.0 - up(&FIXED_AXIS, tic)) * plot_height - 7.0))
-                    .flex()
-                    .justify_end()
-                    .text_xs()
-                    .text_color(rgb(theme::TEXT))
-                    .child(FIXED_AXIS.label(tic)),
-            );
+    for tic in x_axis.tics() {
+        chart = chart.child(
+            div()
+                .absolute()
+                .left(px(left + across(tic) * plot_width - 20.0))
+                .w(px(40.0))
+                .top(px(top + plot_height + 2.0))
+                .flex()
+                .justify_center()
+                .text_xs()
+                .text_color(rgb(theme::TEXT))
+                .child(x_axis.label(tic)),
+        );
+    }
+    for tic in y_axis.tics() {
+        chart = chart.child(
+            div()
+                .absolute()
+                .left_0()
+                .w(px(left - 4.0))
+                .top(px(top + (1.0 - up(&y_axis, tic)) * plot_height - 7.0))
+                .flex()
+                .justify_end()
+                .text_xs()
+                .text_color(rgb(theme::TEXT))
+                .child(y_axis.label(tic)),
+        );
     }
     for tic in y2.tics() {
         chart = chart.child(
@@ -583,37 +646,102 @@ fn chart(page: &CompassMot) -> AnyElement {
     let (interference, current) = page.curves();
     let interference = interference.to_vec();
     let current = current.to_vec();
-    chart
+    // Show Point Values, off as ZedGraph starts: the point nearest the pointer on either curve,
+    // `( x, y )` in `"G"`.
+    // `// C#: ExtLibs/ZedGraph/ZedGraph/ZedGraphControl.Events.cs:628-656, 706-792`
+    let tooltip = page.chart.point_query().and_then(|pointer| {
+        let range = |scale: &Scale| mp_chart::Range {
+            low: scale.min,
+            high: scale.max,
+        };
+        let curves = [
+            (interference.iter().copied(), range(&y_axis)),
+            (current.iter().copied(), range(&y2)),
+        ];
+        let (_, (x, y)) = mp_chart::zoom::nearest(
+            curves,
+            (x_axis.min, x_axis.max),
+            pointer,
+            page.chart.size(),
+        )?;
+        Some(format!("( {}, {} )", general_f64(x), general_f64(y)))
+    });
+    // Copy's and Save Image As...'s picture: the curves as the plot draws them, the title and the
+    // legend over them, the throttle under them.
+    let picture = || {
+        #[allow(clippy::cast_possible_truncation)] // fractions of the plot
+        let line = |points: &[Point], scale: &Scale, colour: u32| crate::plotline::Line {
+            points: points
+                .iter()
+                .map(|(x, y)| {
+                    (
+                        x_axis.fraction(*x) as f32,
+                        (1.0 - scale.fraction(*y)) as f32,
+                    )
+                })
+                .collect(),
+            colour: rgb(colour).into(),
+            diamonds: false,
+        };
+        Picture::of(
+            (plot_width, plot_height),
+            &[line(&current, &y2, GREEN), line(&interference, &y_axis, RED)],
+            &[
+                CHART_TITLE.to_owned(),
+                format!("{INTERFERENCE}   {CURRENT}"),
+            ],
+            &[X_TITLE.to_owned()],
+        )
+    };
+    let shown = page.chart.control.scales(page.automatic());
+    let curves = (interference.clone(), current.clone());
+    let plot = crate::probe::measured("compassmot-plot", div())
+        .id("compassmot-plot")
+        .absolute()
+        .left(px(left))
+        .top(px(top))
+        .w(px(plot_width))
+        .h(px(plot_height))
         .child(
             gpui::canvas(
                 |_bounds, _window, _cx| (),
                 move |bounds, (), window, _cx| {
-                    paint(&interference, &current, y2, bounds, window);
+                    paint(&curves.0, &curves.1, (x_axis, y_axis, y2), bounds, window);
                 },
             )
             .absolute()
-            .left(px(left))
-            .top(px(top))
-            .w(px(plot_width))
-            .h(px(plot_height)),
-        )
-        .into_any_element()
+            .size_full(),
+        );
+    let plot = zedgraph::attach(
+        plot,
+        &page.chart,
+        Some(shown),
+        tooltip,
+        picture,
+        "compassmot-plot",
+        |this: &mut MissionPlanner| Some(&mut this.extra.compass_mot.chart),
+        Hooks::NONE,
+        cx,
+    );
+    chart.child(plot).into_any_element()
 }
 
-/// The plot's border and the two curves, clipped to the plot as ZedGraph clips them.
+/// The plot's border and the two curves on the axes shown, clipped to the plot as ZedGraph clips
+/// them (`IsClippedToChartRect`).
 fn paint(
     interference: &[(f64, f64)],
     current: &[(f64, f64)],
-    y2: Scale,
+    axes: (Scale, Scale, Scale),
     bounds: gpui::Bounds<gpui::Pixels>,
     window: &mut Window,
 ) {
+    let (x_axis, y_axis, y2) = axes;
     let width = f32::from(bounds.size.width);
     let height = f32::from(bounds.size.height);
     #[allow(clippy::cast_possible_truncation)]
     let at = |scale: &Scale, (x, y): (f64, f64)| {
-        let across = (FIXED_AXIS.fraction(x) as f32).clamp(0.0, 1.0);
-        let up = (scale.fraction(y) as f32).clamp(0.0, 1.0);
+        let across = x_axis.fraction(x) as f32;
+        let up = scale.fraction(y) as f32;
         gpui::point(
             bounds.origin.x + px(across * width),
             bounds.origin.y + px((1.0 - up) * height),
@@ -652,12 +780,14 @@ fn paint(
     );
     // ZedGraph draws the last curve added first: the current, then the interference over it.
     let current: Vec<_> = current.iter().map(|point| at(&y2, *point)).collect();
-    stroke(window, &current, GREEN);
     let interference: Vec<_> = interference
         .iter()
-        .map(|point| at(&FIXED_AXIS, *point))
+        .map(|point| at(&y_axis, *point))
         .collect();
-    stroke(window, &interference, RED);
+    window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+        stroke(window, &current, GREEN);
+        stroke(window, &interference, RED);
+    });
 }
 
 /// The page, laid out as the Designer lays it out.
@@ -715,7 +845,7 @@ pub fn page(mot: &CompassMot, cx: &mut Context<MissionPlanner>) -> AnyElement {
                 .text_color(rgb(theme::TEXT))
                 .children(mot.label().lines().map(|line| div().child(line.to_owned()))),
         )
-        .child(chart(mot));
+        .child(chart(mot, cx));
     panel(TITLE, body).into_any_element()
 }
 
@@ -840,6 +970,42 @@ mod tests {
         let y2 = page.y2_axis();
         assert!(y2.min <= 4.0 && y2.max >= 10.0, "{y2:?}");
         assert!(page.label().starts_with("Current: 4.00"));
+    }
+
+    /// The chart zooms as `zedGraphControl1` does: a rectangle over the left half and the top
+    /// half sets the X axis to 0-50 and the Y axis to 50-100, both keeping `setupgraph`'s steps of
+    /// 10, the right axis its top half with a step picked for it; Set Scale to Default goes back
+    /// to `setupgraph`'s axes.
+    /// `// C#: GCSViews/ConfigurationView/ConfigCompassMot.cs:150-158`
+    #[test]
+    fn a_zoom_keeps_setupgraphs_steps() {
+        let mut page = CompassMot::default();
+        page.status(&status(500, 10.0, 40));
+        page.status(&status(200, 4.0, 15));
+        assert_eq!(page.axes(), (FIXED_AXIS, FIXED_AXIS, page.y2_axis()));
+        let automatic = page.automatic();
+        assert!(page.chart.control.zoom_mut().drag_zoom(
+            automatic,
+            (0.0, 0.0),
+            (0.5, 0.5),
+            (531.0, 145.0)
+        ));
+        let (x, y, y2) = page.axes();
+        assert_eq!((x.min, x.max, x.major_step), (0.0, 50.0, 10.0));
+        assert_eq!((y.min, y.max, y.major_step), (50.0, 100.0, 10.0));
+        let picked = page.y2_axis();
+        assert!((y2.max - picked.max).abs() < 1e-9, "{y2:?}");
+        assert!((y2.min - f64::midpoint(picked.min, picked.max)).abs() < 1e-9, "{y2:?}");
+        assert_eq!(
+            x.tics(),
+            [0.0, 10.0, 20.0, 30.0, 40.0, 50.0],
+            "a tic each 10"
+        );
+        assert_eq!(
+            page.chart.control.choose("set_default"),
+            mp_chart::zoom::Chosen::Zoomed
+        );
+        assert_eq!(page.axes(), (FIXED_AXIS, FIXED_AXIS, page.y2_axis()));
     }
 
     /// Start through the real link: the command twice, not waited for; the curves emptied

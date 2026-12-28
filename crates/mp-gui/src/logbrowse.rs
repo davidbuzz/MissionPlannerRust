@@ -63,10 +63,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Bounds, Context, MouseButton, Pixels, SharedString, canvas, div, prelude::*, px,
-    relative, rgb, rgba,
+    AnyElement, Bounds, Context, MouseButton, SharedString, canvas, div, prelude::*, px, relative,
+    rgb, rgba,
 };
 use mp_chart::Series;
+use mp_chart::zoom::Settings;
 use mp_log::logparams::LogParam;
 use mp_log::mavgraph::DisplayList;
 use mp_log::overlay::{Firmware, LineAtTime, Mark, Overlays, Positions};
@@ -77,12 +78,13 @@ use mp_units::LatLon;
 
 use crate::MissionPlanner;
 use crate::mapview::MapViewport;
+use crate::plotline::zedgraph::{self, Chart, Hooks, Picture};
 use crate::ui::{action, panel, theme};
 use grid::{Grid, ROW_HEIGHT, TYPE_COLUMN};
 use modifier::Modifier;
 
 use crate::config::failsafe::Lookup;
-use view::{Scales, Zoom};
+use view::Scales;
 
 /// How many columns a curve is reduced to before the plot has been laid out; after, one a pixel.
 const COLUMNS: usize = 240;
@@ -607,9 +609,6 @@ pub struct LogBrowse {
     cursor: Option<usize>,
     /// `markeroverlay`'s one marker: where the record nearest the cursor says the vehicle was.
     marker: Option<LatLon>,
-    /// Where the chart's plotting area was last laid out, in window coordinates, so a double
-    /// click can be turned into a place on its axis.
-    chart_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Every route the log holds, read when it is opened.
     routes: Routes,
     /// What `DrawMap` last put on the map: the routes between the lines the chart shows.
@@ -629,16 +628,10 @@ pub struct LogBrowse {
     preselect_list: Option<usize>,
     /// What the last selection graphed and what it could not.
     preselect_outcome: Option<(usize, Vec<String>)>,
-    /// The chart's zoom.
-    zoom: Zoom,
-    /// A rectangle being dragged, from and to, as fractions of the plotting area.
-    zoom_drag: Option<((f64, f64), (f64, f64))>,
-    /// `IsShowPointValues`: off, as ZedGraph starts.
-    point_values: bool,
-    /// The pointer over the plotting area, as a fraction of it.
-    pointer: Option<(f64, f64)>,
-    /// The chart's context menu, open at a fraction of the plotting area.
-    chart_menu: Option<(f64, f64)>,
+    /// `zg1`'s zoom, pan, context menu and point values, at ZedGraph's defaults - Show Point
+    /// Values off, as ZedGraph starts - and where its plotting area was last laid out, so a press
+    /// or a double click can be turned into a place on its axes ([`crate::plotline::zedgraph`]).
+    chart: Chart<Scales>,
     /// The grid's context menu, `contextMenuStrip1`, open.
     grid_menu: bool,
     /// An `InputBox` or a file dialog, standing in the window.
@@ -668,7 +661,8 @@ pub struct LogBrowse {
     last_dir: Option<std::path::PathBuf>,
 }
 
-/// Pixels a wheel notch is taken as, over the chart.
+/// Pixels a wheel notch is taken as, over the chart, as the tests turn it into a delta.
+#[cfg(test)]
 const WHEEL_NOTCH: f32 = 20.0;
 
 /// The parameter list Show Params shows.
@@ -763,7 +757,6 @@ impl LogBrowse {
             labelled: false,
             cursor: None,
             marker: None,
-            chart_bounds: Rc::new(Cell::new(None)),
             routes: Routes::default(),
             drawn: Rc::new(Routes::default()),
             fit_routes: Rc::new(Cell::new(false)),
@@ -773,11 +766,7 @@ impl LogBrowse {
             preselect: None,
             preselect_list: None,
             preselect_outcome: None,
-            zoom: Zoom::default(),
-            zoom_drag: None,
-            point_values: false,
-            pointer: None,
-            chart_menu: None,
+            chart: Chart::new(Settings::ZEDGRAPH),
             grid_menu: false,
             prompt: None,
             modifiers: BTreeMap::new(),
@@ -835,7 +824,7 @@ impl LogBrowse {
         self.params = mp_log::logparams::from_messages(&parms);
         self.params_view = None;
         self.prompt = None;
-        self.chart_menu = None;
+        self.chart.control.close_menu();
         self.grid_menu = false;
         self.exported = None;
         // `LogBrowse_Load` empties the map's overlay; `DrawMap` fills it when the chart is next
@@ -940,7 +929,7 @@ impl LogBrowse {
         self.plotted.push(plotted);
         // `GraphItem_AddCurve` zooms out all the way before it labels the chart.
         // `// C#: Log/LogBrowse.cs:1685-1690`
-        self.zoom.reset();
+        self.chart.control.reset();
         self.zoom_event();
     }
 
@@ -1079,7 +1068,7 @@ impl LogBrowse {
         self.plotted.push(plotted);
         // `GraphItem_AddCurve` zooms out all the way before it labels the chart.
         // `// C#: Log/LogBrowse.cs:1685-1690`
-        self.zoom.reset();
+        self.chart.control.reset();
         self.zoom_event();
     }
 
@@ -1135,8 +1124,7 @@ impl LogBrowse {
         self.plotted.clear();
         self.labelled = false;
         self.cursor = None;
-        self.zoom.reset();
-        self.zoom_drag = None;
+        self.chart.control.reset();
     }
 
     /// `zg1_ZoomEvent`: the chart's drawn objects are emptied and the labels the ticked boxes
@@ -1241,7 +1229,7 @@ impl LogBrowse {
     #[must_use]
     pub fn scales(&self) -> Option<Scales> {
         let automatic = self.automatic()?;
-        let mut scales = self.zoom.scales(automatic.clone());
+        let mut scales = self.chart.control.scales(automatic.clone());
         for (unit, range) in automatic.left {
             scales.left.entry(unit).or_insert(range);
         }
@@ -1252,91 +1240,84 @@ impl LogBrowse {
     }
 
     /// The chart's zoom.
+    #[cfg(test)]
     #[must_use]
-    pub const fn zoom(&self) -> &Zoom {
-        &self.zoom
+    pub const fn zoom(&self) -> &view::Zoom {
+        self.chart.control.zoom()
     }
 
     /// Where a window position is on the plotting area, as fractions across and down, as it was
     /// last laid out.
+    #[cfg(test)]
     #[must_use]
     pub fn chart_point(&self, window_x: f32, window_y: f32) -> Option<(f64, f64)> {
-        let bounds = self.chart_bounds.get()?;
-        let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-        (width > 0.0 && height > 0.0).then(|| {
-            (
-                f64::from((window_x - f32::from(bounds.origin.x)) / width),
-                f64::from((window_y - f32::from(bounds.origin.y)) / height),
-            )
-        })
+        self.chart.point(window_x, window_y)
     }
 
     /// The plotting area's size in pixels, as last laid out.
     fn chart_size(&self) -> (f32, f32) {
-        self.chart_bounds.get().map_or((0.0, 0.0), |bounds| {
-            (f32::from(bounds.size.width), f32::from(bounds.size.height))
-        })
+        self.chart.size()
     }
 
-    /// A press on the chart that is not a double click: Ctrl with the left button, or the
-    /// middle button, starts a pan; the left button alone starts a rectangle. Either closes an
-    /// open context menu.
+    // The mouse over the chart, as the tests drive it: each does what
+    // `crate::plotline::zedgraph::attach`'s handler for it does with the chart's control - the
+    // ranges shown being `scales` - and then `zg1_ZoomEvent` where ZedGraph raises `ZoomEvent`.
+
+    /// A press on the chart that is not a double click: the middle button (`pan`) starts a pan,
+    /// the left one a rectangle. Either closes an open context menu; with nothing plotted,
+    /// nothing starts.
     /// `// C#: ExtLibs/ZedGraph/ZedGraph/ZedGraphControl.Events.cs:393-480`
+    #[cfg(test)]
     pub fn chart_press(&mut self, at: (f64, f64), pan: bool) {
-        self.chart_menu = None;
         if self.plotted.is_empty() {
+            self.chart.control.close_menu();
             return;
         }
-        if pan {
-            self.zoom.begin_pan(at);
+        let button = if pan {
+            mp_chart::zoom::Button::Middle
         } else {
-            self.zoom_drag = Some((at, at));
-        }
+            mp_chart::zoom::Button::Left
+        };
+        self.chart
+            .control
+            .press(at, button, mp_chart::zoom::Keys::default());
     }
 
     /// The pointer moved over the chart: the point values follow it, a rectangle stretches, a
     /// pan moves every axis.
+    #[cfg(test)]
     pub fn chart_move(&mut self, at: (f64, f64)) {
-        self.pointer = Some(at);
-        if self.zoom.is_panning() {
-            self.chart_pan_to(at);
-        }
-        if let Some((_, to)) = self.zoom_drag.as_mut() {
-            *to = at;
-        }
-    }
-
-    /// The pointer left the chart.
-    pub fn chart_leave(&mut self) {
-        self.pointer = None;
+        let shown = self.scales();
+        self.chart.control.motion(shown, at);
     }
 
     /// The button came up: a rectangle zooms, a pan ends, and either raises `ZoomEvent`.
+    #[cfg(test)]
     pub fn chart_release(&mut self) {
-        if self.zoom.is_panning() {
-            if self.zoom.end_pan() {
-                self.zoom_event();
-            }
-            return;
-        }
-        if let Some((from, to)) = self.zoom_drag.take() {
-            let size = self.chart_size();
-            self.chart_drag_zoom(from, to, size);
+        let shown = self.scales();
+        let size = self.chart.size();
+        if self.chart.control.release(shown, size) {
+            self.zoom_event();
         }
     }
 
     /// `HandleZoomFinish`: every axis zoomed to a dragged rectangle, if it is one.
+    #[cfg(test)]
     pub fn chart_drag_zoom(&mut self, from: (f64, f64), to: (f64, f64), size: (f32, f32)) {
-        let Some(automatic) = self.scales_for_zoom() else {
-            return;
-        };
-        if self.zoom.drag_zoom(automatic, from, to, size) {
+        if let Some(shown) = self.scales()
+            && self
+                .chart
+                .control
+                .zoom_mut()
+                .drag_zoom(shown, from, to, size)
+        {
             self.zoom_event();
         }
     }
 
     /// A wheel event over the chart, by its pixel delta: one zoom step per event by the sign, as
     /// `ZedGraphControl_MouseWheel` reads only `e.Delta < 0`. Returns whether it zoomed.
+    #[cfg(test)]
     pub fn chart_wheel_pixels(&mut self, pixels: f32) -> bool {
         // `ZedGraphControl_MouseWheel` zooms once per event by the sign of `e.Delta`, whatever
         // its size - so one notch is one step, however many lines the desktop puts in a notch.
@@ -1350,64 +1331,35 @@ impl LogBrowse {
     }
 
     /// `ZedGraphControl_MouseWheel`: a notch, towards the user or away.
+    #[cfg(test)]
     pub fn chart_wheel(&mut self, towards_user: bool) {
-        let Some(automatic) = self.scales_for_zoom() else {
+        let Some(shown) = self.scales() else {
             return;
         };
-        self.zoom.wheel(automatic, towards_user);
-        self.zoom_event();
-    }
-
-    /// `HandlePanDrag`.
-    pub fn chart_pan_to(&mut self, at: (f64, f64)) {
-        if let Some(automatic) = self.scales_for_zoom() {
-            self.zoom.pan_to(automatic, at);
+        let at = self.chart.control.pointer().unwrap_or((0.5, 0.5));
+        if self
+            .chart
+            .control
+            .zoom_mut()
+            .wheel(shown, towards_user, at)
+        {
+            self.zoom_event();
         }
     }
 
-    /// The ranges a zoom starts from when it is the first: what is on screen.
-    fn scales_for_zoom(&self) -> Option<Scales> {
-        self.scales()
-    }
-
-    /// The rectangle being dragged, if one is.
-    #[must_use]
-    pub const fn zoom_drag(&self) -> Option<((f64, f64), (f64, f64))> {
-        self.zoom_drag
-    }
-
     /// Opens ZedGraph's context menu: a right click on the chart.
+    #[cfg(test)]
     pub fn open_chart_menu(&mut self, at: (f64, f64)) {
-        self.chart_menu = Some(at);
-        self.zoom_drag = None;
-    }
-
-    /// The chart's context menu, if it is open.
-    #[must_use]
-    pub const fn chart_menu(&self) -> Option<(f64, f64)> {
-        self.chart_menu
+        self.chart.control.open_menu(at);
     }
 
     /// One of the chart menu's items, by its ZedGraph name: `show_val`, `unzoom`, `undo_all`,
     /// `set_default`. Un-Zoom and Undo All do nothing with nothing to undo, where the C# draws
     /// them disabled. Each but Show Point Values ends in `ZoomEvent`.
     /// `// C#: ExtLibs/ZedGraph/ZedGraph/ZedGraphControl.ContextMenu.cs:130-200, 615-800`
+    #[cfg(test)]
     pub fn chart_menu_item(&mut self, item: &str) {
-        self.chart_menu = None;
-        let changed = match item {
-            "show_val" => {
-                self.point_values = !self.point_values;
-                false
-            }
-            "unzoom" => self.zoom.undo(),
-            "undo_all" => self.zoom.undo_all(),
-            "set_default" => {
-                self.zoom.set_default();
-                true
-            }
-            _ => false,
-        };
-        if changed {
+        if self.chart.control.choose(item) == mp_chart::zoom::Chosen::Zoomed {
             self.zoom_event();
         }
     }
@@ -1461,19 +1413,17 @@ impl LogBrowse {
     }
 
     /// Whether Show Point Values is on.
+    #[cfg(test)]
     #[must_use]
     pub const fn point_values(&self) -> bool {
-        self.point_values
+        self.chart.control.point_values()
     }
 
     /// The tooltip for the point nearest the pointer, when Show Point Values is on:
     /// `HandlePointValues`.
     #[must_use]
     pub fn point_tooltip(&self, size: (f32, f32)) -> Option<String> {
-        if !self.point_values {
-            return None;
-        }
-        let pointer = self.pointer?;
+        let pointer = self.chart.point_query()?;
         let scales = self.scales()?;
         let axes = Axes {
             left: scales.left.clone(),
@@ -1734,27 +1684,26 @@ impl LogBrowse {
             "log.map.drawn.photos".to_owned(),
             drawn.cameras.len().to_string(),
         ));
-        facts.push(("log.zoom.depth".to_owned(), self.zoom.depth().to_string()));
+        let zoom = self.chart.control.zoom();
+        facts.push(("log.zoom.depth".to_owned(), zoom.depth().to_string()));
         facts.push((
             "log.zoom.x".to_owned(),
-            match (self.zoom.is_zoomed(), self.x_range()) {
+            match (zoom.is_zoomed(), self.x_range()) {
                 (true, Some((low, high))) => format!("{low:.3},{high:.3}"),
                 _ => "auto".to_owned(),
             },
         ));
         facts.push((
             "log.zoom.undo".to_owned(),
-            self.zoom
-                .top()
-                .map_or_else(none, |kind| kind.undo_text().to_owned()),
+            zoom.top().map_or_else(none, |kind| kind.undo_text().to_owned()),
         ));
         facts.push((
             "log.zoom.dragging".to_owned(),
-            self.zoom_drag.is_some().to_string(),
+            self.chart.control.band().is_some().to_string(),
         ));
         facts.push((
             "log.chart.pointvalues".to_owned(),
-            self.point_values.to_string(),
+            self.chart.control.point_values().to_string(),
         ));
         facts.push((
             "log.chart.tooltip".to_owned(),
@@ -1762,7 +1711,7 @@ impl LogBrowse {
         ));
         facts.push((
             "log.chart.menu".to_owned(),
-            self.chart_menu.is_some().to_string(),
+            self.chart.control.menu().is_some().to_string(),
         ));
         facts.push(("log.grid.menu".to_owned(), self.grid_menu.to_string()));
         facts.push((
@@ -1889,7 +1838,7 @@ impl LogBrowse {
             self.cursor_time = None;
         }
         if move_graph && let (Some(x), Some(scales)) = (self.cursor_x(), self.scales()) {
-            self.zoom.centre_x(scales, x);
+            self.chart.control.zoom_mut().centre_x(scales, x);
         }
         if move_grid
             && self.grid_filled
@@ -2262,7 +2211,7 @@ impl LogBrowse {
             ));
             graphed += 1;
         }
-        self.zoom.reset();
+        self.chart.control.reset();
         self.zoom_event();
         self.status = Some(if skipped.is_empty() {
             format!("{}: {graphed} graphed", list.name)
@@ -2299,7 +2248,7 @@ impl LogBrowse {
             text: text.to_owned(),
             field,
         });
-        self.chart_menu = None;
+        self.chart.control.close_menu();
         self.grid_menu = false;
     }
 
@@ -2503,7 +2452,7 @@ impl LogBrowse {
     /// Opens or closes the grid's context menu: a right click on it.
     pub fn toggle_grid_menu(&mut self) {
         self.grid_menu = !self.grid_menu && self.grid.is_some();
-        self.chart_menu = None;
+        self.chart.control.close_menu();
     }
 
     /// Whether the grid's context menu is open.
@@ -3388,17 +3337,19 @@ fn chart_label(label: &Label, fraction: f32) -> AnyElement {
 /// axis, and the legend carries each series' own extent - a plot with an auto-scaled axis and no
 /// numbers on it says only "this went up and down".
 ///
-/// A double click anywhere on it is `zg1_MouseDoubleClick`. The rest is ZedGraph's, as `zg1`
-/// keeps its defaults: a left drag zooms to the rectangle, Ctrl and a left drag or a middle drag
-/// pans, the wheel zooms, a right click opens its context menu, and with that menu's Show Point
-/// Values on - it starts off, and `LogBrowse` never turns it on - the pointer shows the value of
-/// the point nearest it. `zg1_MouseMoveEvent` itself only debounces.
+/// A double click on its plotting area is `zg1_MouseDoubleClick`. The rest is ZedGraph's, as
+/// `zg1` keeps its defaults, and every graph's ([`crate::plotline::zedgraph`]): a left drag zooms
+/// to the rectangle, Ctrl and a left drag or a middle drag pans, the wheel zooms, a right click
+/// opens its context menu - Copy, Save Image As..., Show Point Values and the undos - and with
+/// Show Point Values on - it starts off, and `LogBrowse` never turns it on - the pointer shows the
+/// value of the point nearest it. `zg1_MouseMoveEvent` itself only debounces.
 /// `// C#: Log/LogBrowse.cs:3278-3297, 3574-3586;
 /// ExtLibs/ZedGraph/ZedGraph/ZedGraphControl.Events.cs:393-480, 670-800, 839-876`
 #[allow(clippy::too_many_lines)] // one element tree, drawn in the C#'s layers
 fn plot_panel(browse: &LogBrowse, cx: &mut Context<MissionPlanner>) -> AnyElement {
     let plotted = browse.plotted();
     let scales = browse.scales();
+    let shown = scales.clone();
     let range = scales.as_ref().map(|scales| scales.x);
     let (from, to) = range.unwrap_or((f64::INFINITY, f64::NEG_INFINITY));
     let axes = scales.map_or_else(Axes::default, |scales| Axes {
@@ -3420,22 +3371,15 @@ fn plot_panel(browse: &LogBrowse, cx: &mut Context<MissionPlanner>) -> AnyElemen
         })
     };
 
-    let bounds = Rc::clone(&browse.chart_bounds);
+    // `zg1`'s plotting area, which records where it was laid out for turning a press or a double
+    // click into a place on the axes (`zedgraph::attach`, below).
     let mut plot = crate::probe::measured("log-chart", div())
+        .id("log-chart")
         .absolute()
         .top(px(LABEL_LANE))
         .left_0()
         .right_0()
-        .h(px(PLOT_HEIGHT))
-        // Where it was laid out, for turning a double click into a place on the axis.
-        .child(
-            canvas(
-                move |laid_out, _window, _cx| bounds.set(Some(laid_out)),
-                |_bounds, (), _window, _cx| {},
-            )
-            .absolute()
-            .size_full(),
-        );
+        .h(px(PLOT_HEIGHT));
     if axes.is_empty() {
         plot = plot.child(
             div()
@@ -3494,54 +3438,56 @@ fn plot_panel(browse: &LogBrowse, cx: &mut Context<MissionPlanner>) -> AnyElemen
         "log.chart.points",
         lines.iter().map(|line| line.points.len()).sum::<usize>(),
     );
-    plot = plot.child(crate::plotline::element(lines));
+    plot = plot.child(crate::plotline::element(lines.clone()));
 
-    // The rectangle a left drag is drawing, dashed, as ZedGraph draws its reversible frame.
-    if let Some((drag_from, drag_to)) = browse.zoom_drag() {
-        #[allow(clippy::cast_possible_truncation)] // fractions of the plotting area
-        let (left, top, right, bottom) = (
-            drag_from.0.min(drag_to.0).clamp(0.0, 1.0) as f32,
-            drag_from.1.min(drag_to.1).clamp(0.0, 1.0) as f32,
-            drag_from.0.max(drag_to.0).clamp(0.0, 1.0) as f32,
-            drag_from.1.max(drag_to.1).clamp(0.0, 1.0) as f32,
-        );
-        plot = plot.child(
-            div()
-                .absolute()
-                .left(relative(left))
-                .top(relative(top))
-                .w(relative(right - left))
-                .h(relative(bottom - top))
-                .border_1()
-                .border_dashed()
-                .border_color(rgb(theme::TEXT)),
-        );
-    }
-    // Show Point Values: the tooltip, beside the pointer.
-    if let (Some(text), Some(pointer)) = (browse.point_tooltip(browse.chart_size()), browse.pointer)
-    {
-        #[allow(clippy::cast_possible_truncation)] // a fraction of the plotting area
-        let (left, top) = (
-            pointer.0.clamp(0.0, 0.8) as f32,
-            pointer.1.clamp(0.0, 0.9) as f32,
-        );
-        plot = plot.child(
-            crate::probe::measured("log-chart-tooltip", div())
-                .absolute()
-                .left(relative(left))
-                .top(relative(top))
-                .ml(px(12.0))
-                .mt(px(12.0))
-                .px_1()
-                .border_1()
-                .border_color(rgb(theme::BORDER))
-                .bg(rgb(theme::BG))
-                .text_xs()
-                .text_color(rgb(theme::TEXT))
-                .whitespace_nowrap()
-                .child(text),
-        );
-    }
+    // `zg1`'s own: the rectangle a left drag draws, Show Point Values' tooltip, the context menu
+    // and its boxes, the press, the wheel and the double click - `zg1_MouseDoubleClick` - with
+    // `zg1_ZoomEvent` after each change of the ranges.
+    let size = browse.chart_size();
+    let tooltip = browse.point_tooltip(size);
+    // Copy's and Save Image As...'s picture: the plot, the axes' spans over it, the x axis's and
+    // the curves' names under it.
+    let picture = || {
+        let mut above: Vec<String> = axes
+            .left
+            .iter()
+            .map(|(unit, range)| {
+                let name = if unit.is_empty() {
+                    "left".to_owned()
+                } else {
+                    format!("left ({unit})")
+                };
+                format!("{name}: {:.3} to {:.3}", range.low, range.high)
+            })
+            .collect();
+        if let Some(range) = axes.right {
+            above.push(format!("right: {:.3} to {:.3}", range.low, range.high));
+        }
+        let names: Vec<&str> = plotted.iter().map(|shown| shown.label.as_str()).collect();
+        let below = vec![
+            range.map_or_else(String::new, |(from, to)| {
+                format!("{}: {from:.1} to {to:.1}", browse.x_axis().title())
+            }),
+            names.join("   "),
+        ];
+        Picture::of(size, &lines, &above, &below)
+    };
+    let plot = zedgraph::attach(
+        plot,
+        &browse.chart,
+        shown,
+        tooltip,
+        picture,
+        "log-chart",
+        |this: &mut MissionPlanner| Some(&mut this.log_browse.chart),
+        Hooks {
+            zoomed: Some(|this: &mut MissionPlanner| this.log_browse.zoom_event()),
+            double_click: Some(|this: &mut MissionPlanner, at: (f64, f64)| {
+                this.log_browse.double_click(at.0);
+            }),
+        },
+        cx,
+    );
 
     let chart = div()
         .id("log-chart-area")
@@ -3554,89 +3500,6 @@ fn plot_panel(browse: &LogBrowse, cx: &mut Context<MissionPlanner>) -> AnyElemen
             labels(browse)
                 .iter()
                 .filter_map(|label| across(label.x).map(|at| chart_label(label, at))),
-        )
-        .children(browse.chart_menu().map(|at| chart_menu(browse, at, cx)))
-        // `MouseDoubleClick`, which Windows raises on the second press; the first press starts a
-        // rectangle, or with Ctrl a pan, as ZedGraph's `MouseDown` does.
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
-                let (x, y) = (f32::from(event.position.x), f32::from(event.position.y));
-                let Some(at) = this.log_browse.chart_point(x, y) else {
-                    return;
-                };
-                if event.click_count == 2 {
-                    this.log_browse.double_click(at.0);
-                } else {
-                    this.log_browse.chart_press(at, event.modifiers.control);
-                }
-                cx.notify();
-            }),
-        )
-        .on_mouse_down(
-            MouseButton::Middle,
-            cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
-                let (x, y) = (f32::from(event.position.x), f32::from(event.position.y));
-                if let Some(at) = this.log_browse.chart_point(x, y) {
-                    this.log_browse.chart_press(at, true);
-                    cx.notify();
-                }
-            }),
-        )
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
-                let (x, y) = (f32::from(event.position.x), f32::from(event.position.y));
-                if let Some(at) = this.log_browse.chart_point(x, y) {
-                    this.log_browse.open_chart_menu(at);
-                    cx.notify();
-                }
-            }),
-        )
-        .on_mouse_move(
-            cx.listener(|this, event: &gpui::MouseMoveEvent, _window, cx| {
-                let (x, y) = (f32::from(event.position.x), f32::from(event.position.y));
-                if let Some(at) = this.log_browse.chart_point(x, y) {
-                    this.log_browse.chart_move(at);
-                    cx.notify();
-                }
-            }),
-        )
-        .on_mouse_up(
-            MouseButton::Left,
-            cx.listener(|this, _event: &gpui::MouseUpEvent, _window, cx| {
-                this.log_browse.chart_release();
-                cx.notify();
-            }),
-        )
-        .on_mouse_up(
-            MouseButton::Middle,
-            cx.listener(|this, _event: &gpui::MouseUpEvent, _window, cx| {
-                this.log_browse.chart_release();
-                cx.notify();
-            }),
-        )
-        .on_mouse_up_out(
-            MouseButton::Left,
-            cx.listener(|this, _event: &gpui::MouseUpEvent, _window, cx| {
-                this.log_browse.chart_release();
-                cx.notify();
-            }),
-        )
-        .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
-            if !*hovered {
-                this.log_browse.chart_leave();
-                cx.notify();
-            }
-        }))
-        .on_scroll_wheel(
-            cx.listener(|this, event: &gpui::ScrollWheelEvent, _window, cx| {
-                let delta = event.delta.pixel_delta(px(WHEEL_NOTCH));
-                if this.log_browse.chart_wheel_pixels(f32::from(delta.y)) {
-                    cx.notify();
-                }
-                cx.stop_propagation();
-            }),
         );
 
     // The axes, as text: which units the left side is split into and what each spans, and the
@@ -3727,75 +3590,6 @@ fn plot_panel(browse: &LogBrowse, cx: &mut Context<MissionPlanner>) -> AnyElemen
             .child(legend),
     )
     .into_any_element()
-}
-
-/// ZedGraph's context menu, as `contextMenuStrip1_Opening` builds it for `zg1`: Show Point
-/// Values, ticked when on; the undo of the last zoom, pan or wheel, named for it; Undo All
-/// Zoom/Pan; Set Scale to Default. The two undo items are drawn dimmed with nothing to undo, as
-/// ZedGraph disables them. Copy and Save Image As are not here: gpui renders no image of a view
-/// to copy or save. `LogBrowse`'s `Zg1_ContextMenuBuilder` adds nothing.
-/// `// C#: ExtLibs/ZedGraph/ZedGraph/ZedGraphControl.ContextMenu.cs:97-205;
-/// ExtLibs/ZedGraph/ZedGraph/ZedGraphLocale.resx; Log/LogBrowse.cs:324-357`
-fn chart_menu(browse: &LogBrowse, at: (f64, f64), cx: &mut Context<MissionPlanner>) -> AnyElement {
-    let undo = browse.zoom().top();
-    let items: [(&'static str, String, bool); 4] = [
-        ("show_val", "Show Point Values".to_owned(), true),
-        (
-            "unzoom",
-            undo.map_or("Un-Zoom", view::Kind::undo_text).to_owned(),
-            undo.is_some(),
-        ),
-        ("undo_all", "Undo All Zoom/Pan".to_owned(), undo.is_some()),
-        ("set_default", "Set Scale to Default".to_owned(), true),
-    ];
-    let mut menu = div()
-        .absolute()
-        .flex()
-        .flex_col()
-        .border_1()
-        .border_color(rgb(theme::BORDER))
-        .bg(rgb(theme::PANEL));
-    for (name, text, enabled) in items {
-        let id = match name {
-            "show_val" => "log-chart-menu-show_val",
-            "unzoom" => "log-chart-menu-unzoom",
-            "undo_all" => "log-chart-menu-undo_all",
-            _ => "log-chart-menu-set_default",
-        };
-        // `item.Checked`: a tick beside Show Point Values while it is on.
-        let ticked = name == "show_val" && browse.point_values();
-        let mut item = crate::probe::measured(id, div())
-            .id(id)
-            .flex()
-            .items_center()
-            .gap_1()
-            .px_2()
-            .py(px(2.0))
-            .text_xs()
-            .whitespace_nowrap()
-            .text_color(rgb(if enabled { theme::TEXT } else { theme::DIM }))
-            .child(div().size_2().rounded_sm().bg(rgb(if ticked {
-                theme::ACCENT
-            } else {
-                theme::PANEL
-            })))
-            .child(text);
-        if enabled {
-            item = item
-                .cursor_pointer()
-                .hover(|style| style.bg(rgb(theme::BORDER)))
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.log_browse.chart_menu_item(name);
-                    cx.notify();
-                }));
-        }
-        menu = menu.child(item);
-    }
-    #[allow(clippy::cast_possible_truncation)] // a fraction of the plotting area
-    let (left, down) = (at.0.clamp(0.0, 0.8) as f32, at.1.clamp(0.0, 0.7) as f32);
-    menu.left(relative(left))
-        .top(px(down.mul_add(PLOT_HEIGHT, LABEL_LANE)))
-        .into_any_element()
 }
 
 /// `splitContainerZgMap`: the chart, and the map beside it once the Map box shows it.
@@ -5781,13 +5575,43 @@ mod tests {
     fn a_pointer_is_a_fraction_of_the_charts_width() {
         let browse = LogBrowse::new();
         assert_eq!(browse.chart_point(100.0, 20.0), None, "not laid out yet");
-        browse.chart_bounds.set(Some(Bounds {
+        browse.chart.set_bounds(Some(Bounds {
             origin: gpui::point(px(40.0), px(10.0)),
             size: gpui::size(px(400.0), px(260.0)),
         }));
         assert_eq!(browse.chart_point(240.0, 140.0), Some((0.5, 0.5)));
         assert_eq!(browse.chart_point(40.0, 10.0), Some((0.0, 0.0)));
         assert_eq!(browse.chart_size(), (400.0, 260.0));
+    }
+
+    /// The chart's context menu is `zg1`'s, every graph's (`crate::plotline::zedgraph`), its
+    /// items named under `log-chart` as the scripts click them (tests/gui/log-zoom.gui).
+    /// `// C#: ExtLibs/ZedGraph/ZedGraph/ZedGraphControl.ContextMenu.cs:118-208`
+    #[test]
+    fn the_chart_menu_is_zedgraphs_named_for_the_scripts() {
+        let browse = LogBrowse::new();
+        let names: Vec<&str> = browse
+            .chart
+            .control
+            .items()
+            .iter()
+            .map(|item| item.name)
+            .collect();
+        let ids: Vec<String> = names
+            .iter()
+            .map(|name| crate::plotline::zedgraph::item_id("log-chart", name))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "log-chart-menu-copy",
+                "log-chart-menu-save_as",
+                "log-chart-menu-show_val",
+                "log-chart-menu-unzoom",
+                "log-chart-menu-undo_all",
+                "log-chart-menu-set_default",
+            ]
+        );
     }
 
     /// Opening a log takes the last one's marker and cursor away.

@@ -39,6 +39,11 @@
 //! 10 ms; the chart redraws every frame; the CSV writer is closed whenever the window closes,
 //! where the C# closes it only while its port is open; a failed write or a file that cannot be
 //! made goes on the status line where the C# would throw.
+//!
+//! The chart zooms, pans and has its context menu as `zg1` has them at ZedGraph's defaults
+//! ([`crate::plotline::zedgraph`]); the 100 ms timer then moves the x axis on as the time passes
+//! (`mp_chart::zoom::rolls`), so a zoom or a pan of it lasts until the time reaches its end, and
+//! the y axis stays as the zoom left it.
 //! `// C#: Controls/RAW_Sensor.cs, Controls/RAW_Sensor.Designer.cs, Controls/RAW_Sensor.resx,
 //! GCSViews/FlightData.cs:1466-1471`
 
@@ -52,12 +57,14 @@ use std::path::{Path, PathBuf};
 use web_time::{Duration, Instant};
 
 use gpui::{AnyElement, Context, SharedString, Window, div, prelude::*, px, rgb};
+use mp_chart::zoom::{Plain, Settings, rolls};
 use mp_chart::{Series, auto_range};
 use mp_vehicle::VehicleState;
 
 use crate::MissionPlanner;
 use crate::config::mavlink_controls::ProgressBar;
 use crate::gauge::Dial;
+use crate::plotline::zedgraph::{self, Chart, Hooks, Picture};
 use crate::telemetry::TelemetryView;
 use crate::ui::{action, theme};
 
@@ -165,6 +172,9 @@ pub struct RawSensor {
     last_sample: Option<Instant>,
     /// `ax`, `ay`, `az`, `gx`, `gy`, `gz` as last sampled.
     latest: [f32; 6],
+    /// `zg1`'s zoom, pan and menu, at ZedGraph's defaults.
+    /// `// C#: Controls/RAW_Sensor.Designer.cs:596-607`
+    chart: Chart<Plain>,
 }
 
 impl Default for RawSensor {
@@ -176,7 +186,7 @@ impl Default for RawSensor {
 impl RawSensor {
     /// No form showing.
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             open: false,
             tab: Tab::RawSensor,
@@ -190,6 +200,7 @@ impl RawSensor {
             csv_lines: 0,
             last_sample: None,
             latest: [0.0; 6],
+            chart: Chart::new(Settings::ZEDGRAPH),
         }
     }
 
@@ -352,7 +363,35 @@ impl RawSensor {
                 series.clear();
             }
         }
+        self.roll(time);
         failure
+    }
+
+    /// `timer1_Tick`'s x axis: one a zoom or a pan set goes back on the window that follows the
+    /// time once the time is past a major step short of its end, as `xScale.Max` and `Min` are
+    /// set again there, nothing pushed. The window is this chart's own ([`mp_chart::window`]).
+    /// `// C#: Controls/RAW_Sensor.cs:115-122`
+    fn roll(&mut self, time: f64) {
+        if let Some(current) = self.chart.control.zoom_mut().current_mut()
+            && rolls(current.x, time)
+        {
+            current.x = mp_chart::window(time);
+        }
+    }
+
+    /// What the chart shows: the last ten seconds and the curves' range over them, or what a
+    /// zoom or a pan left; `None` with nothing to show.
+    #[must_use]
+    pub fn shown(&self) -> Option<Plain> {
+        let latest = self
+            .series
+            .iter()
+            .filter_map(Series::latest_time)
+            .fold(0.0_f64, f64::max);
+        let (from, to) = mp_chart::window(latest);
+        let borrowed: Vec<&Series> = self.series.iter().collect();
+        let range = auto_range(&borrowed, from, to)?;
+        Some(self.chart.control.scales(Plain::new((from, to), range)))
     }
 
     /// What a script can see: whether the window is open, its tab, the combo's text, the boxes,
@@ -389,6 +428,7 @@ impl RawSensor {
                 .map_or_else(|| "none".to_owned(), |path| path.display().to_string()),
         );
         crate::facts::record("raw.csv.lines", self.csv_lines);
+        self.chart.record_facts("raw.chart");
         let state = view.state.as_deref();
         let joined = |values: [i32; 8]| {
             values
@@ -695,7 +735,7 @@ fn raw_sensor_page(
         }
         page = page.child(list);
     }
-    page.child(chart(raw))
+    page.child(chart(raw, cx))
 }
 
 /// One dial, `170` square, drawn by the scene painter with its one needle at `value`.
@@ -753,15 +793,20 @@ fn check_box(
 /// step past the newest point; the plot's ten seconds end at it here. The black curve is drawn
 /// in the text's colour, which the dark plot would otherwise swallow.
 /// `// C#: Controls/RAW_Sensor.cs:38-90, 112-133`
-fn chart(raw: &RawSensor) -> AnyElement {
-    let latest = raw
-        .series
-        .iter()
-        .filter_map(Series::latest_time)
-        .fold(0.0_f64, f64::max);
-    let (from, to) = mp_chart::window(latest);
-    let borrowed: Vec<&Series> = raw.series.iter().collect();
-    let range = auto_range(&borrowed, from, to);
+fn chart(raw: &RawSensor, cx: &mut Context<MissionPlanner>) -> AnyElement {
+    let shown = raw.shown();
+    let (from, to) = shown.as_ref().map_or_else(
+        || {
+            let latest = raw
+                .series
+                .iter()
+                .filter_map(Series::latest_time)
+                .fold(0.0_f64, f64::max);
+            mp_chart::window(latest)
+        },
+        |shown| shown.x,
+    );
+    let range = shown.as_ref().and_then(Plain::y_axis);
     let mut legend = div().flex().flex_wrap().gap_3().justify_center();
     for (name, colour) in TRACES {
         legend = legend.child(
@@ -773,7 +818,8 @@ fn chart(raw: &RawSensor) -> AnyElement {
                 .child(div().text_xs().text_color(rgb(theme::TEXT)).child(name)),
         );
     }
-    let mut plot = div()
+    let mut plot = crate::probe::measured("raw-chart-plot", div())
+        .id("raw-chart-plot")
         .relative()
         .flex_1()
         .min_w(px(0.0))
@@ -783,9 +829,8 @@ fn chart(raw: &RawSensor) -> AnyElement {
         || (String::new(), String::new()),
         |range| (format!("{:.0}", range.high), format!("{:.0}", range.low)),
     );
-    if let Some(range) = range {
-        let lines = raw
-            .series
+    let lines: Vec<crate::plotline::Line> = range.map_or_else(Vec::new, |range| {
+        raw.series
             .iter()
             .zip(TRACES)
             .map(|(series, (_, colour))| crate::plotline::Line {
@@ -793,9 +838,39 @@ fn chart(raw: &RawSensor) -> AnyElement {
                 colour: rgb(trace_colour(colour)).into(),
                 diamonds: false,
             })
-            .collect();
-        plot = plot.child(crate::plotline::element(lines));
+            .collect()
+    });
+    if range.is_some() {
+        plot = plot.child(crate::plotline::element(lines.clone()));
     }
+    // Copy's and Save Image As...'s picture: the plot, "Raw Sensors" and its range over it, the
+    // seconds under it.
+    let picture = || {
+        Picture::of(
+            raw.chart.size(),
+            &lines,
+            &["Raw Sensors".to_owned(), format!("Raw Data {bottom} to {top}")],
+            &[format!("Time {from:.0} to {to:.0}")],
+        )
+    };
+    // Show Point Values, off as ZedGraph starts: the point nearest the pointer.
+    let tooltip = match (shown.as_ref(), raw.chart.point_query()) {
+        (Some(shown), Some(pointer)) => {
+            zedgraph::series_point_text(&raw.series, shown, pointer, raw.chart.size())
+        }
+        _ => None,
+    };
+    let plot = zedgraph::attach(
+        plot,
+        &raw.chart,
+        shown,
+        tooltip,
+        picture,
+        "raw-chart-plot",
+        |this: &mut MissionPlanner| Some(&mut this.raw_sensor.chart),
+        Hooks::NONE,
+        cx,
+    );
     crate::probe::measured("raw-chart", at(6.0, 185.0, 742.0, 290.0))
         .id("raw-chart")
         .flex()
@@ -1041,5 +1116,32 @@ mod tests {
         assert_eq!(rc_in(&state)[7], 2500);
         assert_eq!(servo_out(&state)[2], 900);
         let _ = bar("raw-bar-test".to_owned(), 0.0, 0.0, "Radio 1", 900);
+    }
+
+    /// `zg1` zooms as ZedGraph's defaults have it; `timer1_Tick` then takes a zoomed x axis
+    /// back on the window that follows the time, the y axis left as the zoom made it; a new form
+    /// starts unzoomed.
+    /// `// C#: Controls/RAW_Sensor.cs:115-122`
+    #[test]
+    fn a_zoom_keeps_its_y_axis_and_the_timer_takes_its_x_axis_back() {
+        let mut raw = RawSensor::new();
+        raw.open(true).unwrap();
+        for step in 0..120 {
+            let at = f64::from(step) / 10.0;
+            raw.series[0].push(at, at.cos());
+        }
+        let shown = raw.shown().expect("something shown");
+        assert_eq!(shown.x, mp_chart::window(11.9));
+        assert!(raw.chart.control.wheel(Some(shown.clone()), 1.0, (0.5, 0.5)));
+        let zoomed = raw.shown().expect("something shown");
+        let y = zoomed.y_axis().expect("a y axis");
+        assert_ne!(Some(y), shown.y_axis());
+        raw.roll(11.9);
+        let rolled = raw.shown().expect("something shown");
+        assert_eq!(rolled.x, mp_chart::window(11.9));
+        assert_eq!(rolled.y_axis(), Some(y));
+        assert_eq!(raw.chart.control.zoom().depth(), 1);
+        assert_eq!(raw.open(true), Ok(()));
+        assert!(!raw.chart.control.zoom().is_zoomed(), "a new form, a new control");
     }
 }

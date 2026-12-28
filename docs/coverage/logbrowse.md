@@ -5,7 +5,7 @@ Generated from `crates/mp-gui/src/logbrowse/coverage.rs` by `cargo test -p mp-gu
 | table | total | done | elsewhere | missing | plumbing | dropped |
 |---|---:|---:|---:|---:|---:|---:|
 | designer | 37 | 29 | 0 | 0 | 6 | 2 |
-| beyond the designer | 16 | 11 | 0 | 0 | 3 | 2 |
+| beyond the designer | 16 | 13 | 0 | 0 | 3 | 0 |
 
 ## `Log/LogBrowse.designer.cs`
 
@@ -57,12 +57,12 @@ Generated from `crates/mp-gui/src/logbrowse/coverage.rs` by `cargo test -p mp-gu
 | `chk_datagrid, chk_time, CHK_map, chk_errors, chk_mode, chk_msg` | CheckedChanged | `(lambdas in LoadLog2)` | the boxes remembered as LB_Grid, LB_Time, LB_Map, LB_Error, LB_Mode, LB_MSG | done: `fn apply_remembered` |
 | `dataGridView1` | RowUnshared | `dataGridView1_RowUnshared` | an empty handler | plumbing |
 | `zg1` | ContextMenuBuilder | `Zg1_ContextMenuBuilder` | adds nothing: its three items are commented out | plumbing |
-| `zg1` | MouseDown/MouseUp | `(ZedGraph) HandleZoomFinish` | a left drag: every axis zoomed to the rectangle | done: `fn chart_drag_zoom` |
-| `zg1` | MouseWheel | `(ZedGraph) ZedGraphControl_MouseWheel` | the wheel: every axis zoomed a tenth | done: `fn chart_wheel` |
-| `zg1` | MouseDown/MouseMove | `(ZedGraph) HandlePanDrag` | Ctrl and a left drag, or a middle drag: every axis panned | done: `fn chart_pan_to` |
+| `zg1` | MouseDown/MouseUp | `(ZedGraph) HandleZoomFinish` | a left drag: every axis zoomed to the rectangle | done: `fn drag_zoom` |
+| `zg1` | MouseWheel | `(ZedGraph) ZedGraphControl_MouseWheel` | the wheel: every axis zoomed a tenth | done: `fn wheel` |
+| `zg1` | MouseDown/MouseMove | `(ZedGraph) HandlePanDrag` | Ctrl and a left drag, or a middle drag: every axis panned | done: `fn pan_to` |
 | `zg1` | MouseMove | `(ZedGraph) HandlePointValues` | the point under the pointer, when Show Point Values is on | done: `fn point_tooltip` |
-| `zg1 menu` | Click | `(ZedGraph) MenuClick_Copy` | Copy | dropped: an image of the chart to the clipboard: gpui renders no image of a view to copy |
-| `zg1 menu` | Click | `(ZedGraph) MenuClick_SaveAs` | Save Image As... | dropped: an image of the chart to a file: gpui renders no image of a view to save |
+| `zg1 menu` | Click | `(ZedGraph) MenuClick_Copy` | Copy | done: `fn copy` |
+| `zg1 menu` | Click | `(ZedGraph) MenuClick_SaveAs` | Save Image As... | done: `fn answer_save` |
 | `zg1 menu` | Click | `(ZedGraph) MenuClick_ShowValues` | Show Point Values | done: `log-chart-menu-show_val` |
 | `zg1 menu` | Click | `(ZedGraph) MenuClick_ZoomOut` | Un-Zoom / Un-Pan | done: `log-chart-menu-unzoom` |
 | `zg1 menu` | Click | `(ZedGraph) MenuClick_ZoomOutAll` | Undo All Zoom/Pan | done: `log-chart-menu-undo_all` |

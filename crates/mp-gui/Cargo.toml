@@ -112,7 +112,11 @@ jiff = { workspace = true }
 
 # Constructing a gpui RenderImage needs image::Frame, and gpui does not re-export the image crate.
 # The same version mp-tiles decodes with, so a tile crosses the boundary without converting.
-image.workspace = true
+# A graph's Save Image As... writes the formats ZedGraph's dialog offers (ZedGraphControl.
+# ContextMenu.cs:373-379): PNG and JPEG are the workspace's, GIF, TIFF and BMP added here - gpui
+# turns the same three on for its own image crate already, so the lock and the build are as they
+# were.
+image = { workspace = true, features = ["gif", "tiff", "bmp"] }
 
 # The HUD menu's GStreamer runtime, downloaded as a zip on Windows (GStreamer.DownloadGStreamer):
 # its deflated entries inflated for mp_video::zip. The SITL page's probe tests also serve a

@@ -30,17 +30,34 @@
 //! to tessellate, but ten seconds at 10 Hz is a hundred samples over 180 columns, and a bar each
 //! is a row of dots. The line goes through the same min/max reduction, so it cannot hide a
 //! one-sample spike either.
-//! `// C#: GCSViews/FlightData.cs:1950-2030`
+//!
+//! The graph zooms, pans and has its context menu as `zg1` has them - ZedGraph's defaults, which
+//! `FlightData` leaves alone ([`crate::plotline::zedgraph`]). `ZedGraphTimer` then moves the x
+//! axis on as the time passes (`rolls`): a zoom or a pan of the x axis is undone at the next
+//! sample once the time is near its end - at once, for anything up to now - and the y axes stay as
+//! the zoom left them. `zg1`'s double click opens the C#'s field chooser, which the buttons under
+//! the graph stand for here, so a double click does nothing more.
+//! `// C#: GCSViews/FlightData.cs:1950-2030, 5431-5469, 5786; GCSViews/FlightData.Designer.cs:2503-2514`
 
 // This module is internal to the binary; `pub` here documents intent rather than exporting API.
 #![allow(unreachable_pub)]
 
 use gpui::{AnyElement, Context, div, prelude::*, px, rgb};
+use mp_chart::zoom::{Plain, Settings, rolls};
 use mp_chart::{Range, Series, auto_range, window};
 
 use crate::MissionPlanner;
+use crate::plotline::zedgraph::{self, Chart, Hooks, Picture};
 use crate::telemetry::TelemetryView;
 use crate::ui::{action, panel, theme};
+
+/// The plotting area's name, which a script clicks, wheels and drags over; its menu's items are
+/// `tuning-chart-menu-<name>`.
+const CHART_ID: &str = "tuning-chart";
+
+/// The facts the chart's zoom is recorded under: `tuning.chart.zoom.depth` and the rest
+/// ([`Chart::record_facts`]).
+const FACTS: &str = "tuning.chart";
 
 /// How many samples a series keeps.
 ///
@@ -96,6 +113,9 @@ pub struct Tuning {
     /// collapsed, and `CB_tuning` is what uncollapses it.
     /// `// C#: GCSViews/FlightData.cs:1912-1928`
     visible: bool,
+    /// `zg1`'s zoom, pan and menu, at ZedGraph's defaults.
+    /// `// C#: GCSViews/FlightData.Designer.cs:2503-2514`
+    chart: Chart<Plain>,
 }
 
 impl Default for Tuning {
@@ -114,6 +134,7 @@ impl Tuning {
             started: web_time::Instant::now(),
             last_seen: 0,
             visible: false,
+            chart: Chart::new(Settings::ZEDGRAPH),
         };
         tuning.toggle(0);
         tuning.toggle(1);
@@ -144,7 +165,26 @@ impl Tuning {
     /// script (`record_facts`): this is what every frame calls, whatever the screen.
     pub fn sample(&mut self, view: &TelemetryView) {
         self.take(view);
+        if self.visible {
+            self.roll();
+        }
         self.record_facts();
+    }
+
+    /// `ZedGraphTimer_Tick`'s x axis: one a zoom or a pan set goes back on the rolling window once
+    /// the newest sample is past a major step short of its end, as `xScale.Max` and `Min` are set
+    /// again there - with nothing pushed, so Un-Zoom still brings back what the zoom replaced. The
+    /// window it goes back on is this graph's own ([`window`]).
+    /// `// C#: GCSViews/FlightData.cs:5454-5461`
+    fn roll(&mut self) {
+        let Some(newest) = self.newest() else {
+            return;
+        };
+        if let Some(current) = self.chart.control.zoom_mut().current_mut()
+            && rolls(current.x, newest)
+        {
+            current.x = window(newest);
+        }
     }
 
     /// The sample itself.
@@ -209,6 +249,12 @@ impl Tuning {
         for series in &mut self.series {
             series.clear();
         }
+        // `zg1.GraphPane.XAxis.Scale.Min = 0; Max = 1`: the x axis set straight back to the start,
+        // here the window the graph starts on, a zoom's y axes as they were.
+        // `// C#: GCSViews/FlightData.cs:592-593`
+        if let Some(current) = self.chart.control.zoom_mut().current_mut() {
+            current.x = window(0.0);
+        }
     }
 
     /// How many samples the graph holds: the longest series' count.
@@ -236,6 +282,35 @@ impl Tuning {
             self.newest()
                 .map_or_else(|| "none".to_owned(), |at| format!("{:.0}", at.floor())),
         );
+        self.chart.record_facts(FACTS);
+    }
+
+    /// What the plot shows: the rolling window and the series' range over it, or what a zoom or
+    /// a pan set; `None` with nothing to show.
+    #[must_use]
+    pub fn shown(&self) -> Option<Plain> {
+        let latest = self
+            .series()
+            .iter()
+            .filter_map(Series::latest_time)
+            .fold(0.0_f64, f64::max);
+        let (from, to) = window(latest);
+        let borrowed: Vec<&Series> = self.series().iter().collect();
+        let range = auto_range(&borrowed, from, to)?;
+        Some(self.chart.control.scales(Plain::new((from, to), range)))
+    }
+
+    /// Show Point Values' words for the point nearest `pointer`, a fraction of a plot `size`
+    /// pixels showing `shown`: `"( " + x + ", " + y + " )"`, each in `PointValueFormat`'s "G".
+    /// `// C#: ExtLibs/ZedGraph/ZedGraph/ZedGraphControl.Events.cs:628-656, 706-792`
+    #[must_use]
+    pub fn point_text(
+        &self,
+        shown: &Plain,
+        pointer: (f64, f64),
+        size: (f32, f32),
+    ) -> Option<String> {
+        zedgraph::series_point_text(&self.series, shown, pointer, size)
     }
 }
 
@@ -287,23 +362,32 @@ pub fn panel_for(tuning: &Tuning, cx: &mut Context<MissionPlanner>) -> AnyElemen
         .into_any_element();
     }
 
-    let latest = tuning
-        .series()
-        .iter()
-        .filter_map(mp_chart::Series::latest_time)
-        .fold(0.0_f64, f64::max);
-    let (from, to) = window(latest);
-    let borrowed: Vec<&Series> = tuning.series().iter().collect();
-    let range = auto_range(&borrowed, from, to);
+    // What the plot shows: the rolling window, or what a zoom or a pan left.
+    let shown = tuning.shown();
+    let (from, to) = shown.as_ref().map_or_else(
+        || {
+            let latest = tuning
+                .series()
+                .iter()
+                .filter_map(mp_chart::Series::latest_time)
+                .fold(0.0_f64, f64::max);
+            window(latest)
+        },
+        |shown| shown.x,
+    );
+    let drawn = shown.as_ref().and_then(|shown| {
+        shown
+            .y_axis()
+            .map(|range| lines(tuning.series(), range, shown.x.0, shown.x.1))
+    });
 
-    let mut plot = div().relative().h(px(120.0)).w_full();
-    if let Some(range) = range {
-        plot = plot.child(crate::plotline::element(lines(
-            tuning.series(),
-            range,
-            from,
-            to,
-        )));
+    let mut plot = crate::probe::measured(CHART_ID, div())
+        .id(CHART_ID)
+        .relative()
+        .h(px(120.0))
+        .w_full();
+    if let Some(drawn) = drawn.as_ref() {
+        plot = plot.child(crate::plotline::element(drawn.clone()));
     } else {
         plot = plot.child(
             div()
@@ -314,6 +398,44 @@ pub fn panel_for(tuning: &Tuning, cx: &mut Context<MissionPlanner>) -> AnyElemen
                 .child("waiting for telemetry"),
         );
     }
+    let size = tuning.chart.size();
+    let tooltip = match (shown.as_ref(), tuning.chart.point_query()) {
+        (Some(shown), Some(pointer)) => tuning.point_text(shown, pointer, size),
+        _ => None,
+    };
+    // Copy's and Save Image As...'s picture: the plot, and the seconds and the values under it.
+    let picture = || {
+        let values: Vec<String> = tuning
+            .series()
+            .iter()
+            .map(|series| {
+                format!(
+                    "{} {}",
+                    series.name,
+                    series
+                        .latest()
+                        .map_or_else(|| "--".to_owned(), |value| format!("{value:.2}"))
+                )
+            })
+            .collect();
+        Picture::of(
+            size,
+            drawn.as_deref().unwrap_or_default(),
+            &[],
+            &[format!("{from:.0}s to {to:.0}s"), values.join("   ")],
+        )
+    };
+    let plot = zedgraph::attach(
+        plot,
+        &tuning.chart,
+        shown,
+        tooltip,
+        picture,
+        CHART_ID,
+        |this: &mut MissionPlanner| Some(&mut this.tuning.chart),
+        Hooks::NONE,
+        cx,
+    );
 
     // The field buttons, which are how a different value gets watched.
     let mut chooser = div().flex().flex_wrap().gap_1();
@@ -533,6 +655,134 @@ mod tests {
         tuning.sample(&view);
         assert_eq!(tuning.samples(), 1);
         assert!(tuning.newest().is_some_and(|at| at < 1.0));
+    }
+
+    /// Ten seconds of a sine on roll, the graph showing.
+    fn sampled() -> Tuning {
+        let mut tuning = Tuning::new();
+        tuning.set_visible(true);
+        for step in 0..100 {
+            let at = 20.0 + f64::from(step) / 10.0;
+            tuning.series[0].push(at, at.sin());
+        }
+        tuning
+    }
+
+    /// The graph zooms as `zg1` does, and `ZedGraphTimer` puts a zoomed x axis back on the rolling
+    /// window at the next sample, the y axis left as the zoom made it; Un-Zoom brings back what
+    /// the wheel replaced.
+    /// `// C#: GCSViews/FlightData.cs:5454-5461`
+    #[test]
+    fn a_zoom_keeps_its_y_axis_and_the_timer_takes_its_x_axis_back() {
+        let mut tuning = sampled();
+        let shown = tuning.shown().expect("something shown");
+        assert_eq!(shown.x, window(29.9));
+        let automatic_y = shown.y_axis().expect("a y axis");
+        // A notch away from the user: everything a tenth narrower about the middle.
+        assert!(tuning.chart.control.wheel(Some(shown.clone()), 1.0, (0.5, 0.5)));
+        let zoomed = tuning.shown().expect("something shown");
+        let span = |range: Range| range.high - range.low;
+        let y = zoomed.y_axis().expect("a y axis");
+        assert!((span(y) - 0.9 * span(automatic_y)).abs() < 1e-9);
+        assert!((zoomed.x.1 - zoomed.x.0 - 9.0).abs() < 1e-9);
+        // The next sample: the time is past a step short of the zoomed end, so x rolls back.
+        tuning.roll();
+        let rolled = tuning.shown().expect("something shown");
+        assert_eq!(rolled.x, window(29.9));
+        assert_eq!(rolled.y_axis(), Some(y), "the y axis stays zoomed");
+        assert_eq!(tuning.chart.control.zoom().depth(), 1);
+        // Un-Zoom: automatic again.
+        assert_eq!(
+            tuning.chart.control.choose("unzoom"),
+            mp_chart::zoom::Chosen::Zoomed
+        );
+        assert!(!tuning.chart.control.zoom().is_zoomed());
+        assert_eq!(tuning.shown(), Some(shown));
+    }
+
+    /// A rectangle dragged over the plot zooms both axes to it; the x axis then rolls back.
+    #[test]
+    fn a_dragged_rectangle_zooms_the_y_axis_to_it() {
+        let mut tuning = sampled();
+        let shown = tuning.shown().expect("something shown");
+        let range = shown.y_axis().expect("a y axis");
+        assert!(tuning.chart.control.press(
+            (0.25, 0.25),
+            mp_chart::zoom::Button::Left,
+            mp_chart::zoom::Keys::default()
+        ));
+        tuning.chart.control.motion(Some(shown.clone()), (0.75, 0.75));
+        assert!(
+            tuning
+                .chart
+                .control
+                .release(Some(shown.clone()), (400.0, 120.0))
+        );
+        let zoomed = tuning.shown().expect("something shown");
+        let y = zoomed.y_axis().expect("a y axis");
+        let quarter = (range.high - range.low) / 4.0;
+        assert!((y.low - (range.low + quarter)).abs() < 1e-9, "{y:?}");
+        assert!((y.high - (range.high - quarter)).abs() < 1e-9, "{y:?}");
+        assert!((zoomed.x.0 - (shown.x.0 + 2.5)).abs() < 1e-9);
+        tuning.roll();
+        assert_eq!(tuning.shown().map(|shown| shown.x), Some(window(29.9)));
+    }
+
+    /// Play's `XAxis.Scale.Min = 0`, `Max = 1`: a zoomed x axis back at the start, its y axis kept.
+    /// `// C#: GCSViews/FlightData.cs:592-593`
+    #[test]
+    fn play_puts_a_zoomed_x_axis_back_at_the_start() {
+        let mut tuning = sampled();
+        let shown = tuning.shown().expect("something shown");
+        assert!(tuning.chart.control.wheel(Some(shown), 1.0, (0.5, 0.5)));
+        let y = tuning
+            .chart
+            .control
+            .zoom()
+            .current()
+            .and_then(Plain::y_axis);
+        tuning.clear();
+        let current = tuning.chart.control.zoom().current().expect("still zoomed");
+        assert_eq!(current.x, window(0.0));
+        assert_eq!(current.y_axis(), y);
+    }
+
+    /// Show Point Values' words: the point nearest the pointer as `( x, y )`, each as .NET's "G"
+    /// writes it; nothing further than seven pixels.
+    #[test]
+    fn point_values_are_zedgraphs_words() {
+        let mut tuning = Tuning::new();
+        tuning.series[0].push(1.0, 0.5);
+        tuning.series[0].push(2.0, -0.25);
+        let shown = Plain::new(
+            (0.0, 10.0),
+            Range {
+                low: -1.0,
+                high: 1.0,
+            },
+        );
+        // (2, -0.25) is at a fifth across and five eighths down.
+        assert_eq!(
+            tuning.point_text(&shown, (0.2, 0.625), (400.0, 120.0)),
+            Some("( 2, -0.25 )".to_owned())
+        );
+        assert_eq!(
+            tuning.point_text(&shown, (0.6, 0.5), (400.0, 120.0)),
+            None
+        );
+    }
+
+    /// The zoom script's names are the chart's: its plotting area, its menu's items and the facts
+    /// `Chart::record_facts` writes under `tuning.chart`.
+    #[test]
+    fn the_zoom_scripts_names_exist() {
+        zedgraph::assert_script_names(
+            include_str!("../../../tests/gui/tuning-graph-zoom.gui"),
+            CHART_ID,
+            FACTS,
+            &["tuning-show"],
+            &[],
+        );
     }
 
     /// Every field has a colour, including past the end of the table.

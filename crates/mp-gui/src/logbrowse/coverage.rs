@@ -357,21 +357,21 @@ pub const BEYOND: &[Action] = &[
         "MouseDown/MouseUp",
         "(ZedGraph) HandleZoomFinish",
         "a left drag: every axis zoomed to the rectangle",
-        Done("fn chart_drag_zoom"),
+        Done("fn drag_zoom"),
     ),
     row(
         "zg1",
         "MouseWheel",
         "(ZedGraph) ZedGraphControl_MouseWheel",
         "the wheel: every axis zoomed a tenth",
-        Done("fn chart_wheel"),
+        Done("fn wheel"),
     ),
     row(
         "zg1",
         "MouseDown/MouseMove",
         "(ZedGraph) HandlePanDrag",
         "Ctrl and a left drag, or a middle drag: every axis panned",
-        Done("fn chart_pan_to"),
+        Done("fn pan_to"),
     ),
     row(
         "zg1",
@@ -385,14 +385,14 @@ pub const BEYOND: &[Action] = &[
         "Click",
         "(ZedGraph) MenuClick_Copy",
         "Copy",
-        Dropped("an image of the chart to the clipboard: gpui renders no image of a view to copy"),
+        Done("fn copy"),
     ),
     row(
         "zg1 menu",
         "Click",
         "(ZedGraph) MenuClick_SaveAs",
         "Save Image As...",
-        Dropped("an image of the chart to a file: gpui renders no image of a view to save"),
+        Done("fn answer_save"),
     ),
     row(
         "zg1 menu",
@@ -525,6 +525,9 @@ mod tests {
         include_str!("grid.rs"),
         include_str!("view.rs"),
         include_str!("export.rs"),
+        // The chart's zoom, pan and menu, every graph's: `zg1`'s at ZedGraph's defaults.
+        include_str!("../plotline/zedgraph.rs"),
+        include_str!("../../../mp-chart/src/zoom.rs"),
     ];
 
         fn designer() -> Option<String> {
@@ -652,6 +655,6 @@ mod tests {
         let beyond = counts(BEYOND);
         eprintln!("LogBrowse designer: {designer:?}; beyond: {beyond:?}");
         assert_eq!(designer, (29, 0, 0, 6, 2));
-        assert_eq!(beyond, (11, 0, 0, 3, 2));
+        assert_eq!(beyond, (13, 0, 0, 3, 0));
     }
 }

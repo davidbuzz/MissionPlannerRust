@@ -1117,9 +1117,22 @@ pub fn modal(
     keys: BoxKeys,
     window: &Window,
 ) -> AnyElement {
+    modal_in(id, title, text, alert, buttons, keys, window.viewport_size())
+}
+
+/// [`modal`] over a window `size` big, for a screen drawn without its `Window` that kept the
+/// size from where it was last laid out (a graph's message box, `crate::plotline::zedgraph`).
+pub fn modal_in(
+    id: &'static str,
+    title: &str,
+    text: &str,
+    alert: bool,
+    buttons: Vec<AnyElement>,
+    keys: BoxKeys,
+    size: gpui::Size<gpui::Pixels>,
+) -> AnyElement {
     // The keys answer the box drawn last this frame, which is the one on top.
     box_keys::show(id, keys);
-    let size = window.viewport_size();
     let dialog = crate::probe::measured(id, div())
         .flex()
         .flex_col()

@@ -71,8 +71,9 @@
 //!   keyboard does not move its selection;
 //! * a field's value with a NUL in it is shown up to the NUL, as the Win32 tree draws a string;
 //! * the graph is the part of ZedGraph the handler sets up - its curves, legend, axis titles and
-//!   date and linear scales ([`DateScale`], [`crate::plan::elevation::Scale`]) - not ZedGraph's
-//!   zoom, pan and context menu, nor `IsPreventLabelOverlap`'s widening of a step to fit
+//!   date and linear scales ([`DateScale`], [`crate::plan::elevation::Scale`]) - and ZedGraph's
+//!   zoom, pan and context menu at its defaults, as every graph here has them
+//!   ([`crate::plotline::zedgraph`]); not `IsPreventLabelOverlap`'s widening of a step to fit
 //!   measured labels; the Y axis's title is written level, over the axis;
 //! * the subscriptions are made again when the application's link is replaced by another - a
 //!   connect, a reopen - where the C#'s one `comPort` keeps its subscribers across them;
@@ -98,6 +99,7 @@ use web_time::{Duration, Instant};
 use gpui::{
     AnyElement, Context, FocusHandle, KeyDownEvent, SharedString, Window, div, prelude::*, px, rgb,
 };
+use mp_chart::zoom::{Plain, Settings};
 use mp_link::inspector::{Packet, PacketInspector, PacketSubscription};
 use mp_mavlink::{FieldInfo, FieldValue};
 use mp_mavlink_dialects::all::{MavComponent, MavMessage};
@@ -107,6 +109,7 @@ use mp_vehicle::DateTime;
 use super::optional::{InputBox, at, button, input_box};
 use crate::MissionPlanner;
 use crate::plan::elevation::Scale;
+use crate::plotline::zedgraph::Chart;
 use crate::telemetry::Telemetry;
 use crate::textfield::KeyOutcome;
 use crate::ui::theme;
@@ -812,6 +815,9 @@ pub struct Graph {
     subscription: Option<PacketSubscription>,
     /// When its timer next ticks.
     next_draw: Instant,
+    /// `zg1`'s zoom, pan and menu: `new ZedGraphControl()`'s, at ZedGraph's defaults.
+    /// `// C#: Controls/MAVLinkInspector.cs:345`
+    pub chart: Chart<Plain>,
 }
 
 /// The Y axis's title for a message's field: its `[Units("...")]`, which mavgen writes as the
@@ -848,6 +854,7 @@ impl Graph {
             shown: curves,
             subscription: None,
             next_draw: now + GRAPH_EVERY,
+            chart: Chart::new(Settings::ZEDGRAPH),
         }
     }
 
@@ -1150,6 +1157,20 @@ impl DateScale {
         Self {
             min: even_step(min, false, unit),
             max: even_step(max, true, unit),
+            major_step,
+            unit,
+        }
+    }
+
+    /// `DateScale.PickScale` for a scale whose `Min` and `Max` were set - by a zoom, a pan or the
+    /// stack: the ends kept, the step and its unit picked for the range between them.
+    /// `// C#: ExtLibs/ZedGraph/ZedGraph/DateScale.cs:431-475`
+    #[must_use]
+    pub fn fixed(min: f64, max: f64) -> Self {
+        let (major_step, unit) = date_step(max - min, TARGET_X_STEPS);
+        Self {
+            min,
+            max,
             major_step,
             unit,
         }
@@ -1743,6 +1764,9 @@ pub fn record_facts(holder: &InspectorWindow) {
             format!("config.inspector.graph.{index}.yaxis"),
             &graph.y_title,
         );
+        graph
+            .chart
+            .record_facts(&format!("config.inspector.graph.{index}"));
     }
 }
 
@@ -2006,7 +2030,7 @@ fn form(
 const PLOT_MARGINS: (f32, f32, f32, f32) = (64.0, 48.0, 20.0, 46.0);
 
 /// A graph's form: a caption with a close box, and the pane - the legend, the axes' titles
-/// and labels, and the curves.
+/// and labels, and the curves - with `zg1`'s zoom, pan and menu.
 /// `// C#: Controls/MAVLinkInspector.cs:344-445`
 fn graph_form(
     graph: &Graph,
@@ -2020,6 +2044,12 @@ fn graph_form(
         &graph.y_title,
         &graph.shown,
         graph.ranges(),
+        &graph.chart,
+        move |this: &mut MissionPlanner| {
+            access(this)
+                .and_then(|inspector| inspector.graphs.get_mut(index))
+                .map(|graph| &mut graph.chart)
+        },
         move |this| {
             if let Some(inspector) = access(this) {
                 inspector.close_graph(index);
@@ -2030,28 +2060,105 @@ fn graph_form(
     )
 }
 
+/// The axes a graph shows: what `AxisChange` picks for its points' ranges - the date axis and
+/// the linear one, grace and whole steps added - or, zoomed or panned, the ends the zoom set,
+/// each axis's step picked for its range as `PickScale` picks one for a scale whose `Min` and
+/// `Max` are not automatic.
+/// `// C#: ExtLibs/ZedGraph/ZedGraph/DateScale.cs:431-475; ExtLibs/ZedGraph/ZedGraph/Scale.cs:2394-2449`
+#[must_use]
+pub(crate) fn graph_scales(
+    ranges: ((f64, f64), (f64, f64)),
+    chart: &Chart<Plain>,
+) -> (DateScale, Scale, Plain) {
+    let ((x_low, x_high), (y_low, y_high)) = ranges;
+    let (x_auto, y_auto) = (
+        DateScale::pick(x_low, x_high),
+        Scale::pick(y_low, y_high, None),
+    );
+    let automatic = Plain::new(
+        (x_auto.min, x_auto.max),
+        mp_chart::Range {
+            low: y_auto.min,
+            high: y_auto.max,
+        },
+    );
+    let Some(zoomed) = chart.control.zoom().current() else {
+        return (x_auto, y_auto, automatic);
+    };
+    let y = zoomed.y_axis().unwrap_or(mp_chart::Range {
+        low: y_auto.min,
+        high: y_auto.max,
+    });
+    (
+        DateScale::fixed(zoomed.x.0, zoomed.x.1),
+        Scale::pick(0.0, 0.0, Some((y.low, y.high))),
+        zoomed.clone(),
+    )
+}
+
+/// Show Point Values' words for the point nearest `pointer`: `"( " + x + ", " + y + " )"`, the
+/// date in `PointDateFormat`, which the handler leaves at `XDate.DefaultFormatStr`, `"g"` - the
+/// culture's short date and time, `M/d/yyyy h:mm tt` - and the value in `"G"`.
+/// `// C#: ExtLibs/ZedGraph/ZedGraph/ZedGraphControl.Events.cs:628-656, 706-792;
+/// ExtLibs/ZedGraph/ZedGraph/ZedGraphControl.cs:165; ExtLibs/ZedGraph/ZedGraph/XDate.cs:118, 1559-1612`
+#[must_use]
+pub(crate) fn graph_point_text(
+    shown: &Curves,
+    axes: (&DateScale, &Scale),
+    pointer: (f64, f64),
+    size: (f32, f32),
+) -> Option<String> {
+    let (x, y) = axes;
+    let range = mp_chart::Range {
+        low: y.min,
+        high: y.max,
+    };
+    let curves = shown
+        .list
+        .iter()
+        .map(|curve| (curve.points.iter().copied(), range));
+    let (_, (at, value)) = mp_chart::zoom::nearest(curves, (x.min, x.max), pointer, size)?;
+    Some(format!("( {}, {} )", point_date(at), general_f64(value)))
+}
+
+/// `XDate.ToString(dVal, "g")`: the date the culture's short way, `M/d/yyyy h:mm tt`.
+/// `// C#: ExtLibs/ZedGraph/ZedGraph/XDate.cs:1559-1612`
+#[must_use]
+pub fn point_date(x: f64) -> String {
+    calendar(x).map_or_else(
+        || "Date Error".to_owned(),
+        |date| date.strftime("%-m/%-d/%Y %-I:%M %p").to_string(),
+    )
+}
+
 /// A graph's form as both inspectors draw one, ids under `prefix`: a caption with a close box
-/// (`on_close`), and the pane - the legend, the axes' titles and labels, and the curves.
-#[allow(clippy::too_many_arguments)] // the pane's parts
-pub(crate) fn graph_pane(
+/// (`on_close`), and the pane - the legend, the axes' titles and labels, and the curves - its
+/// plotting area `zg1`'s, zooming, panning and with its menu ([`crate::plotline::zedgraph`]),
+/// through `chart`, which `chart_of` reaches again. The plotting area is `<prefix>-<index>-plot`,
+/// its menu's items `<prefix>-<index>-plot-menu-<name>`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // the pane's parts
+pub(crate) fn graph_pane<F>(
     prefix: &str,
     index: usize,
     y_title: &str,
     shown: &Curves,
     ranges: ((f64, f64), (f64, f64)),
+    chart: &Chart<Plain>,
+    chart_of: F,
     on_close: impl Fn(&mut MissionPlanner) + 'static,
     window: &Window,
     cx: &mut Context<MissionPlanner>,
-) -> AnyElement {
+) -> AnyElement
+where
+    F: for<'a> Fn(&'a mut MissionPlanner) -> Option<&'a mut Chart<Plain>> + Copy + 'static,
+{
     let (width, height) = GRAPH_SIZE;
     let caption_height = 26.0;
     let pane_height = height - caption_height;
     let (left, top, right, bottom) = PLOT_MARGINS;
     let plot_width = width - left - right;
     let plot_height = pane_height - top - bottom;
-    let ((x_low, x_high), (y_low, y_high)) = ranges;
-    let x_scale = DateScale::pick(x_low, x_high);
-    let y_scale = Scale::pick(y_low, y_high, None);
+    let (x_scale, y_scale, axes) = graph_scales(ranges, chart);
     #[allow(clippy::cast_possible_truncation)]
     let across = |x: f64| x_scale.fraction(x) as f32;
     #[allow(clippy::cast_possible_truncation)]
@@ -2133,10 +2240,11 @@ pub(crate) fn graph_pane(
                 .text_color(rgb(theme::TEXT))
                 .child(X_TITLE),
         );
-    for tic in x_scale.tics() {
+    let x_tics = x_scale.tics();
+    for tic in &x_tics {
         pane = pane.child(
-            text(DateScale::label(tic))
-                .left(px(left + across(tic) * plot_width - 40.0))
+            text(DateScale::label(*tic))
+                .left(px(left + across(*tic) * plot_width - 40.0))
                 .w(px(80.0))
                 .flex()
                 .justify_center()
@@ -2166,17 +2274,48 @@ pub(crate) fn graph_pane(
             diamonds: false,
         })
         .collect();
-    pane = pane.child(
-        div()
-            .absolute()
-            .left(px(left))
-            .top(px(top))
-            .w(px(plot_width))
-            .h(px(plot_height))
-            .border_1()
-            .border_color(rgb(theme::BORDER))
-            .child(crate::plotline::element(lines)),
+    let plot_id = format!("{prefix}-{index}-plot");
+    let tooltip = chart.point_query().and_then(|pointer| {
+        graph_point_text(shown, (&x_scale, &y_scale), pointer, chart.size())
+    });
+    // Copy's and Save Image As...'s picture: the plot, the legend and the Y axis's title over it,
+    // the X axis's labels and title under it.
+    let picture = || {
+        let legend: Vec<&str> = shown
+            .list
+            .iter()
+            .map(|curve| curve.label.as_str())
+            .collect();
+        let labels: Vec<String> = x_tics.iter().map(|tic| DateScale::label(*tic)).collect();
+        crate::plotline::zedgraph::Picture::of(
+            (plot_width, plot_height),
+            &lines,
+            &[legend.join("   "), y_scale.title(y_title)],
+            &[labels.join("   "), X_TITLE.to_owned()],
+        )
+    };
+    let area = crate::probe::measured(plot_id.clone(), div())
+        .id(SharedString::from(plot_id.clone()))
+        .absolute()
+        .left(px(left))
+        .top(px(top))
+        .w(px(plot_width))
+        .h(px(plot_height))
+        .border_1()
+        .border_color(rgb(theme::BORDER))
+        .child(crate::plotline::element(lines.clone()));
+    let area = crate::plotline::zedgraph::attach(
+        area,
+        chart,
+        Some(axes),
+        tooltip,
+        picture,
+        &plot_id,
+        chart_of,
+        crate::plotline::zedgraph::Hooks::NONE,
+        cx,
     );
+    pane = pane.child(area);
     let form = div()
         .flex()
         .flex_col()
@@ -3018,6 +3157,100 @@ mod tests {
         assert_eq!(date_step(20.0 / 1_440.0, 7.0), (5.0, DateUnit::Minute));
         assert_eq!(date_step(0.5, 7.0), (2.0, DateUnit::Hour));
         assert_eq!(date_step(5.0, 7.0), (1.0, DateUnit::Day));
+    }
+
+    /// Graph It's graph shows what `AxisChange` picks until it is zoomed; zoomed, the ends the
+    /// zoom set with steps picked for them - a fifth of the five seconds is a second, its tics
+    /// on whole seconds inside the ends.
+    /// `// C#: ExtLibs/ZedGraph/ZedGraph/DateScale.cs:431-475`
+    #[test]
+    fn the_graph_shows_its_zoom_with_steps_picked_for_it() {
+        let second = 1.0 / 86_400.0;
+        let start = 25_569.0 + 10.0 * second;
+        let ranges = ((start, start + 5.0 * second), (-1.0, 1.0));
+        let mut chart = Chart::<Plain>::new(Settings::ZEDGRAPH);
+        let (x, y, automatic) = graph_scales(ranges, &chart);
+        assert_eq!(x, DateScale::pick(start, start + 5.0 * second));
+        assert_eq!(y, Scale::pick(-1.0, 1.0, None));
+        assert_eq!(automatic.x, (x.min, x.max));
+        // A rectangle over the middle half across and the top half down.
+        assert!(chart.control.zoom_mut().drag_zoom(
+            automatic.clone(),
+            (0.25, 0.0),
+            (0.75, 0.5),
+            (556.0, 360.0)
+        ));
+        let (x, y, zoomed) = graph_scales(ranges, &chart);
+        let quarter = (automatic.x.1 - automatic.x.0) / 4.0;
+        assert!((x.min - (automatic.x.0 + quarter)).abs() < 1e-12);
+        assert!((x.max - (automatic.x.1 - quarter)).abs() < 1e-12);
+        assert_eq!((x.major_step, x.unit), (1.0, DateUnit::Second));
+        assert!(x.tics().iter().all(|tic| (x.min..=x.max).contains(tic)));
+        let range = automatic.y_axis().expect("a y axis");
+        assert!((y.min - f64::midpoint(range.low, range.high)).abs() < 1e-12);
+        assert!((y.max - range.high).abs() < 1e-12);
+        assert_eq!(zoomed.x, (x.min, x.max));
+        assert_eq!(DateScale::fixed(x.min, x.max), x);
+    }
+
+    /// The zoom script's names are the graph's: its plotting area, its menu's items and the facts
+    /// `Chart::record_facts` writes under the graph's prefix - and the inspector's own, which its
+    /// first script already holds to the source.
+    #[test]
+    fn the_zoom_scripts_names_exist() {
+        let script = include_str!("../../../../tests/gui/config-mavlink-inspector-zoom.gui");
+        crate::plotline::zedgraph::assert_script_names(
+            script,
+            "inspector-graph-0-plot",
+            "config.inspector.graph.0",
+            &[
+                "setup-page-ConfigAdvanced",
+                "advanced-but_mavinspector",
+                "inspector-toggle-1",
+                "inspector-toggle-1-1",
+                "inspector-toggle-1-1-30",
+                "inspector-node-1-1-30-roll",
+                "inspector-graphit",
+                "inspector-points-ok",
+                "inspector-graph-0-close",
+                "inspector-close",
+            ],
+            &[
+                "config.inspector.graph.0.points",
+                "config.inspector.graph.0.curves",
+                "config.inspector.graph.0.yaxis",
+            ],
+        );
+        let first = include_str!("../../../../tests/gui/config-mavlink-inspector.gui");
+        for name in [
+            "inspector-toggle-1-1-30",
+            "inspector-node-1-1-30-roll",
+            "inspector-points-ok",
+            "inspector-graph-0-close",
+        ] {
+            assert!(first.contains(name), "{name}");
+        }
+    }
+
+    /// Show Point Values on Graph It's graph: the nearest point's date in `"g"`, `M/d/yyyy h:mm
+    /// tt`, and its value in `"G"`.
+    #[test]
+    fn a_point_value_is_the_short_date_and_the_value() {
+        assert_eq!(point_date(25_569.0), "1/1/1970 12:00 AM");
+        assert_eq!(point_date(25_569.5 + 3.0 / 1_440.0), "1/1/1970 12:03 PM");
+        assert_eq!(point_date(f64::NAN), "Date Error");
+        let mut curves = Curves::new("ATTITUDE.roll".to_owned(), 50);
+        curves.push(0, "roll", (25_569.5, 0.25));
+        let x = DateScale::fixed(25_569.0, 25_570.0);
+        let y = Scale::pick(0.0, 0.0, Some((0.0, 1.0)));
+        assert_eq!(
+            graph_point_text(&curves, (&x, &y), (0.5, 0.75), (556.0, 360.0)),
+            Some("( 1/1/1970 12:00 PM, 0.25 )".to_owned())
+        );
+        assert_eq!(
+            graph_point_text(&curves, (&x, &y), (0.1, 0.1), (556.0, 360.0)),
+            None
+        );
     }
 
     /// The product's path: the Advanced page's button opens the window over the application's

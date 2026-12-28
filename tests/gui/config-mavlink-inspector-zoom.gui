@@ -1,0 +1,90 @@
+# The MAVLink Inspector's Graph It graph zooms, pans and has its context menu as its
+# ZedGraphControl has them: `new ZedGraphControl()`, ZedGraph's defaults (Controls/
+# MAVLinkInspector.cs:345; ExtLibs/ZedGraph/ZedGraph/ZedGraphControl.cs:89-244), through the one
+# piece every graph shares (crates/mp-gui/src/plotline/zedgraph.rs, crates/mp-chart/src/zoom.rs).
+#
+# The claims: a wheel notch away from the user narrows both axes a tenth about their middles
+# (ZedGraphControl.Events.cs:839-1011) - 900 thousandths of what was shown; a left drag over the
+# middle half of the plot zooms both axes to the rectangle (:1232-1351) - about 500; the
+# right-click menu has every item enabled with a stack, its Un-Zoom goes back a step and its Set
+# Scale to Default goes back to automatic scaling with what it replaced pushed, so Un-Zoom could
+# bring it back (ZedGraphControl.ContextMenu.cs:118-208, 638-700, 781-828). The date axis keeps
+# what the zoom set; the graph's timer only takes the curves again (MAVLinkInspector.cs:430-439).
+#
+# Needs SITL copter on tcp:127.0.0.1:5760 started from tools/sitl/params/copter.parm, which streams
+# ATTITUDE once asked. Run from the repository root as
+#
+#   tools/gui-test.sh tests/gui/config-mavlink-inspector-zoom.gui -- tcp:127.0.0.1:5760
+#
+# Headless lavapipe run: ~13.6 s.
+
+screen setup
+window 1600x1200
+budget 20
+# A config.xml of its own, so the "Points of history?" answer this script gives is not kept in
+# the settings of the machine running it.
+env MP_CONFIG_XML $WORK/config.xml
+
+expect vehicle.count > 0
+expect params.held > 1000
+click setup-page-ConfigAdvanced
+expect setup.page ConfigAdvanced
+click advanced-but_mavinspector
+expect config.inspector.window true
+
+# ATTITUDE's roll, graphed.
+expect config.inspector.message.1.1.30 ~ ATTITUDE (
+click inspector-toggle-1
+click inspector-toggle-1-1
+click inspector-toggle-1-1-30
+click inspector-node-1-1-30-roll
+expect config.inspector.graphit true
+click inspector-graphit
+expect config.inspector.prompt Points of history?
+click inspector-points-ok
+expect config.inspector.graphs 1
+expect config.inspector.graph.0.points > 3
+expect config.inspector.graph.0.zoom.depth 0
+expect config.inspector.graph.0.zoom.x auto
+
+# The wheel, away from the user: a tenth narrower on both axes.
+scroll inspector-graph-0-plot up 1
+expect config.inspector.graph.0.zoom.depth 1
+expect config.inspector.graph.0.zoom.undo Un-Zoom
+expect config.inspector.graph.0.zoom.step.x 900
+expect config.inspector.graph.0.zoom.step.y 900
+expect config.inspector.graph.0.zoom.x ~ ,
+
+# A rectangle over the middle half of the plot: half of each span.
+drag inspector-graph-0-plot@0.25x0.25 inspector-graph-0-plot@0.75x0.75
+expect config.inspector.graph.0.zoom.depth 2
+expect config.inspector.graph.0.zoom.step.x > 450
+expect config.inspector.graph.0.zoom.step.x < 550
+expect config.inspector.graph.0.zoom.step.y > 450
+expect config.inspector.graph.0.zoom.step.y < 550
+
+# The menu: every item enabled; Un-Zoom back a step.
+click inspector-graph-0-plot:right
+expect config.inspector.graph.0.menu true
+expect config.inspector.graph.0.menu.items copy,save_as,show_val,unzoom,undo_all,set_default
+click inspector-graph-0-plot-menu-unzoom
+expect config.inspector.graph.0.menu false
+expect config.inspector.graph.0.zoom.depth 1
+
+# Set Scale to Default: automatic, what it replaced pushed.
+click inspector-graph-0-plot:right
+click inspector-graph-0-plot-menu-set_default
+expect config.inspector.graph.0.zoom.x auto
+expect config.inspector.graph.0.zoom.depth 2
+expect config.inspector.graph.0.zoom.undo Un-Zoom
+
+# Show Point Values, off as ZedGraph starts, then on.
+expect config.inspector.graph.0.pointvalues false
+click inspector-graph-0-plot:right
+click inspector-graph-0-plot-menu-show_val
+expect config.inspector.graph.0.pointvalues true
+
+click inspector-graph-0-close
+expect config.inspector.graphs 0
+click inspector-close
+expect config.inspector.window false

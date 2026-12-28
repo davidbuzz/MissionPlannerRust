@@ -35,6 +35,10 @@
 use gpui::{ContentMask, Hsla, IntoElement, PathBuilder, Styled, Window, canvas, point, px};
 use mp_chart::{Range, Series};
 
+/// What the mouse does to a graph, `ZedGraphControl`'s zoom, pan and context menu, for every graph
+/// these lines are drawn in.
+pub mod zedgraph;
+
 /// `LineBase.Default.Width`: the pen a curve is drawn with unless it says otherwise.
 /// `// C#: ExtLibs/ZedGraph/ZedGraph/LineBase.cs:114`
 pub const PEN: f32 = 1.0;

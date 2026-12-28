@@ -37,10 +37,15 @@
 //! give exactly what a pass over every sample gives ([`reduce_scan`], kept as the reference).
 //! Deliverable 14's scrub budget, ten million samples in each of eight series at 120 frames a second, is
 //! `benches/scrub_10m.rs`.
+//!
+//! **What the mouse does to a graph is [`zoom`]'s**: ZedGraph's zoom, pan, zoom stack and context
+//! menu, which every `ZedGraphControl` in Mission Planner has at ZedGraph's defaults, as one piece
+//! for every graph here.
 
 use std::collections::VecDeque;
 
 mod lod;
+pub mod zoom;
 
 /// How long the tuning graph shows, in seconds.
 ///

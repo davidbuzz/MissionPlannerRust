@@ -2915,7 +2915,32 @@ pub fn path_box(
     on_done: impl Fn(&mut MissionPlanner, bool) + Clone + 'static,
     cx: &mut Context<MissionPlanner>,
 ) -> AnyElement {
-    let focused = handle.is_focused(window);
+    path_box_in(
+        ids,
+        path,
+        handle,
+        handle.is_focused(window),
+        window.viewport_size(),
+        on_key,
+        on_done,
+        cx,
+    )
+}
+
+/// [`path_box`] over a window `size` big, its box drawn as `focused` says, for a screen drawn
+/// without its `Window` that kept both from where it was last laid out (a graph's Save Image
+/// As..., `crate::plotline::zedgraph`).
+#[allow(clippy::too_many_arguments)]
+pub fn path_box_in(
+    ids: BoxIds,
+    path: &PathBox,
+    handle: &FocusHandle,
+    focused: bool,
+    size: gpui::Size<gpui::Pixels>,
+    on_key: impl Fn(&mut MissionPlanner, &KeyDownEvent) -> bool + 'static,
+    on_done: impl Fn(&mut MissionPlanner, bool) + Clone + 'static,
+    cx: &mut Context<MissionPlanner>,
+) -> AnyElement {
     let on_key = Rc::new(on_key);
     let on_ok = on_done.clone();
     let on_open = on_done.clone();
@@ -3018,7 +3043,6 @@ pub fn path_box(
         ))
         .child(list)
         .child(div().flex().justify_end().gap_2().children(buttons));
-    let size = window.viewport_size();
     gpui::deferred(
         gpui::anchored()
             .position(gpui::point(px(0.0), px(0.0)))

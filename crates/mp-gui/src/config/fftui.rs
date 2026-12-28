@@ -58,7 +58,10 @@
 //! * the form does not resize, so `fftui_Resize`'s rescale never runs; the graphs are the size
 //!   `SetScale` gives them in the Designer's 785 x 489 panel;
 //! * a curve the C# draws `Color.Black` is drawn in the theme's text colour, which is what shows
-//!   on this application's dark graph.
+//!   on this application's dark graph;
+//! * each graph zooms, pans and has its context menu as a `ZedGraphControl` does, with
+//!   `IsShowPointValues` on as `NewZedGraph` and the Designer set it, so the point's tooltip
+//!   shows until the menu's Show Point Values turns it off ([`crate::plotline::zedgraph`]).
 //!
 //! Nothing in `fftui.cs` is dead: the five buttons, the check box and both boxes are wired in the
 //! Designer, and every member has a user. `zedGraphControl1_MouseMoveEvent` only debounces the
@@ -70,13 +73,12 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use gpui::{
-    AnyElement, Bounds, Context, FocusHandle, KeyDownEvent, Pixels, SharedString, Window, canvas,
-    div, prelude::*, px, rgb,
+    AnyElement, Context, FocusHandle, KeyDownEvent, SharedString, Window, div, prelude::*, px, rgb,
 };
+use mp_chart::zoom::Plain;
 use mp_log::dataflash::{LogMessage, Value};
 use mp_log::fft;
 use mp_log::logfile::LogFile;
@@ -85,6 +87,7 @@ use super::firmware::{BoxIds, PathBox, path_box};
 use super::motor_test::NumericUpDown;
 use super::optional::{InputBox, at, button, input_box, label};
 use crate::MissionPlanner;
+use crate::plotline::zedgraph::{self, Chart, Hooks, Picture};
 use crate::textfield::KeyOutcome;
 use crate::ui::theme;
 
@@ -347,6 +350,24 @@ impl Graph {
             y_max: None,
             y2: false,
         }
+    }
+
+    /// The axes the pane shows before any zoom: the x range, then the left and the right axis's
+    /// ranges - `0` to `1` for an axis with nothing on it.
+    #[must_use]
+    pub fn axes(&self) -> Option<Plain> {
+        let x = self.x_range()?;
+        let nothing = mp_chart::Range {
+            low: 0.0,
+            high: 1.0,
+        };
+        Some(Plain {
+            x,
+            y: vec![
+                self.y_range(false).unwrap_or(nothing),
+                self.y_range(true).unwrap_or(nothing),
+            ],
+        })
     }
 
     /// The x range the pane shows: from the lowest x, to `x_max` where it is set.
@@ -995,8 +1016,15 @@ pub fn perform(job: &Job) -> Result<Outcome, String> {
 enum Slot {
     /// `zedGraphControl1`, which lives as long as the form.
     Designer,
-    /// A `NewZedGraph()`.
-    Made(Graph),
+    /// A `NewZedGraph()`: its pane, and the control's zoom, pan and menu.
+    Made(Graph, Box<Chart<Plain>>),
+}
+
+/// A `ZedGraphControl` as `NewZedGraph()` and the Designer make one: ZedGraph's zoom, pan and
+/// menu with `IsShowPointValues = true` ([`crate::plotline::zedgraph`]).
+/// `// C#: Controls/fftui.cs:133-157; Controls/fftui.Designer.cs:54`
+fn control() -> Chart<Plain> {
+    Chart::new(mp_chart::zoom::Settings::POINT_VALUES)
 }
 
 /// Which box a key goes to.
@@ -1039,6 +1067,8 @@ pub struct FftUi {
     pub magnitude: bool,
     /// `zedGraphControl1`'s pane.
     designer: Graph,
+    /// `zedGraphControl1`'s zoom, pan and menu, which last as long as the form.
+    designer_chart: Chart<Plain>,
     /// Whether `zedGraphControl1` has been sized: the Designer makes it 779 x 0.
     designer_shown: bool,
     /// `tableLayoutPanel1.Controls`, in order.
@@ -1054,10 +1084,6 @@ pub struct FftUi {
     running: Option<(Run, Receiver<Result<Outcome, String>>)>,
     /// The last run and how it ended, for the facts.
     pub last: Option<(Run, String)>,
-    /// The pointer over a graph: which, and where as fractions across and down its plot.
-    hover: Option<(usize, f64, f64)>,
-    /// Where each graph's plot was laid out, for the pointer.
-    bounds: Rc<std::cell::RefCell<Vec<Option<Bounds<Pixels>>>>>,
 }
 
 impl Default for FftUi {
@@ -1077,6 +1103,7 @@ impl FftUi {
             start_freq: NumericUpDown::new((defaults.start_freq, 0.0, NUMERIC_MAX)),
             magnitude: false,
             designer: Graph::blank(),
+            designer_chart: control(),
             designer_shown: false,
             panel: vec![Slot::Designer],
             editing: None,
@@ -1084,8 +1111,6 @@ impl FftUi {
             answered: None,
             running: None,
             last: None,
-            hover: None,
-            bounds: Rc::default(),
         }
     }
 
@@ -1101,11 +1126,34 @@ impl FftUi {
     }
 
     /// The graphs the panel shows, in order: `zedGraphControl1` only once it has been sized.
+    #[cfg(test)]
     pub fn graphs(&self) -> impl Iterator<Item = &Graph> {
+        self.charted().map(|(graph, _)| graph)
+    }
+
+    /// The graphs the panel shows, each with its control's zoom, pan and menu.
+    fn charted(&self) -> impl Iterator<Item = (&Graph, &Chart<Plain>)> {
         self.panel.iter().filter_map(|slot| match slot {
-            Slot::Designer => self.designer_shown.then_some(&self.designer),
-            Slot::Made(graph) => Some(graph),
+            Slot::Designer => self
+                .designer_shown
+                .then_some((&self.designer, &self.designer_chart)),
+            Slot::Made(graph, chart) => Some((graph, chart)),
         })
+    }
+
+    /// The zoom, pan and menu of the graph shown `index`-th.
+    fn chart_mut(&mut self, index: usize) -> Option<&mut Chart<Plain>> {
+        let designer_shown = self.designer_shown;
+        let (position, _) = self
+            .panel
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| designer_shown || !matches!(slot, Slot::Designer))
+            .nth(index)?;
+        match self.panel.get_mut(position)? {
+            Slot::Designer => Some(&mut self.designer_chart),
+            Slot::Made(_, chart) => Some(chart),
+        }
     }
 
     /// Whether a handler is running.
@@ -1277,12 +1325,18 @@ impl FftUi {
 
     /// What a run leaves in the panel.
     pub fn apply(&mut self, outcome: Outcome) {
-        self.hover = None;
         match outcome {
-            Outcome::Append(graphs) => self.panel.extend(graphs.into_iter().map(Slot::Made)),
+            Outcome::Append(graphs) => self.panel.extend(
+                graphs
+                    .into_iter()
+                    .map(|graph| Slot::Made(graph, Box::new(control()))),
+            ),
             // `tableLayoutPanel1.Controls.Clear()`: `zedGraphControl1` goes with the rest.
             Outcome::Replace(graphs) => {
-                self.panel = graphs.into_iter().map(Slot::Made).collect();
+                self.panel = graphs
+                    .into_iter()
+                    .map(|graph| Slot::Made(graph, Box::new(control())))
+                    .collect();
             }
             // `tableLayoutPanel1.Controls.Add(zedGraphControl1)`: a control already there is sent
             // to the back, the end of a flow panel; `SetScale` sizes it.
@@ -1334,55 +1388,27 @@ impl FftUi {
         }
     }
 
-    /// The pointer moved over a graph's plot, or left it.
-    pub fn hover(&mut self, at: Option<(usize, f64, f64)>) -> bool {
-        let changed = self.hover != at;
-        self.hover = at;
-        changed
-    }
-
-    /// The tooltip for the point nearest the pointer: `zedGraphControl_PointValueEvent`'s
-    /// `"{0} hz/{1} rpm"`, within ZedGraph's seven pixels of a point.
-    /// `// C#: Controls/fftui.cs:597-600`
+    /// The tooltip for the point nearest the pointer, over whichever graph has it.
     #[must_use]
     pub fn tooltip(&self) -> Option<String> {
-        let (index, across, down) = self.hover?;
-        let graph = self.graphs().nth(index)?;
-        let x = graph.x_range()?;
-        let series: Vec<(mp_chart::Series, mp_chart::Range)> = graph
-            .curves
-            .iter()
-            .filter_map(|curve| Some((curve.series(), graph.y_range(curve.y2)?)))
-            .collect();
-        // A spectrum's bins are in frequency order, so the point search's order is the series'
-        // own (`TimeOrder::of` finds nothing to sort).
-        let orders: Vec<crate::logbrowse::view::TimeOrder> = series
-            .iter()
-            .map(|(series, _)| crate::logbrowse::view::TimeOrder::of(series))
-            .collect();
-        let curves: Vec<crate::logbrowse::view::Curve<'_>> = series
-            .iter()
-            .zip(orders.iter())
-            .map(|((series, range), order)| crate::logbrowse::view::Curve {
-                series,
-                order,
-                range: *range,
-            })
-            .collect();
-        let (_, point) =
-            crate::logbrowse::view::nearest_point(&curves, x, (across, down), plot_size())?;
-        Some(fft::point_value(point.at))
+        self.charted().find_map(|(graph, chart)| point_text(graph, chart))
     }
+}
 
-    /// Where a window position falls on graph `index`'s plot, as it was last laid out.
-    fn plot_point(&self, index: usize, x: f32, y: f32) -> Option<(usize, f64, f64)> {
-        let bounds = (*self.bounds.borrow().get(index)?)?;
-        let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-        let across = (x - f32::from(bounds.origin.x)) / width;
-        let down = (y - f32::from(bounds.origin.y)) / height;
-        ((0.0..=1.0).contains(&across) && (0.0..=1.0).contains(&down) && width > 0.0)
-            .then(|| (index, f64::from(across), f64::from(down)))
-    }
+/// `zedGraphControl_PointValueEvent`'s `"{0} hz/{1} rpm"` for the point nearest the pointer over
+/// a graph, within ZedGraph's seven pixels of one, on the axes the graph shows.
+/// `// C#: Controls/fftui.cs:597-600`
+fn point_text(graph: &Graph, chart: &Chart<Plain>) -> Option<String> {
+    let pointer = chart.point_query()?;
+    let shown = chart.control.scales(graph.axes()?);
+    let curves = graph.curves.iter().filter_map(|curve| {
+        Some((
+            curve.points.iter().copied(),
+            *shown.y.get(usize::from(curve.y2))?,
+        ))
+    });
+    let (_, (x, _)) = mp_chart::zoom::nearest(curves, shown.x, pointer, chart.size())?;
+    Some(fft::point_value(x))
 }
 
 /// A plot's size inside its graph: the graph less its title, axis titles and legend.
@@ -1431,9 +1457,10 @@ pub fn record_facts(window: Option<&FftUi>) {
         ui.path_prompt().map_or("", |(_, text)| text),
     );
     record("config.fft.window.rate", ui.rate_prompt().unwrap_or("none"));
-    let graphs: Vec<&Graph> = ui.graphs().collect();
+    let graphs: Vec<(&Graph, &Chart<Plain>)> = ui.charted().collect();
     record("config.fft.window.graphs", graphs.len());
-    for (index, graph) in graphs.iter().enumerate() {
+    for (index, (graph, chart)) in graphs.iter().enumerate() {
+        chart.record_facts(&format!("config.fft.window.graph.{index}"));
         record(
             format!("config.fft.window.graph.{index}.title"),
             &graph.title,
@@ -1595,17 +1622,24 @@ fn number_box(
 /// Each curve of a graph as a `LineItem` draws it: the line through its points, reduced to
 /// `columns` - one a pixel of the plot - with a hollow diamond at each where it is the FFT's
 /// `SymbolType.Diamond`. It was a bar a column, and a curve with fewer points than the plot has
-/// pixels a row of dots.
+/// pixels a row of dots. Against the axes the graph shows before any zoom.
 /// `// C#: Controls/fftui.cs:81, 110, 327, 522-524`
+#[cfg(test)]
 fn graph_lines(graph: &Graph, columns: usize) -> Vec<crate::plotline::Line> {
-    let Some((from, to)) = graph.x_range() else {
-        return Vec::new();
-    };
+    graph
+        .axes()
+        .map_or_else(Vec::new, |axes| lines_in(graph, &axes, columns))
+}
+
+/// The curves as `graph_lines` draws them, against `shown`, the axes a zoom or a pan left, or the
+/// automatic ones: the x range, then the left axis and the right.
+fn lines_in(graph: &Graph, shown: &Plain, columns: usize) -> Vec<crate::plotline::Line> {
+    let (from, to) = shown.x;
     graph
         .curves
         .iter()
         .filter_map(|curve| {
-            let range = graph.y_range(curve.y2)?;
+            let range = *shown.y.get(usize::from(curve.y2))?;
             Some(crate::plotline::Line {
                 points: crate::plotline::curve(&curve.series(), range, from, to, columns),
                 colour: rgb(curve.colour).into(),
@@ -1617,12 +1651,12 @@ fn graph_lines(graph: &Graph, columns: usize) -> Vec<crate::plotline::Line> {
 }
 
 /// One graph: its title, the plot of its curves as lines, the axis titles, the legend when it
-/// shows, and the tooltip under the pointer.
+/// shows; the plot `zedGraphControl1`'s, zooming, panning, with its menu and the tooltip under the
+/// pointer ([`crate::plotline::zedgraph`]), its menu's items `fft-graph-<index>-menu-<name>`.
 fn graph_element(
     graph: &Graph,
+    chart: &Chart<Plain>,
     index: usize,
-    tooltip: Option<&str>,
-    bounds: &Rc<std::cell::RefCell<Vec<Option<Bounds<Pixels>>>>>,
     access: Access,
     cx: &mut Context<MissionPlanner>,
 ) -> AnyElement {
@@ -1630,8 +1664,11 @@ fn graph_element(
     let (plot_width, plot_height) = plot_size();
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a plot's width
     let columns = plot_width.max(1.0) as usize;
-    let cell = Rc::clone(bounds);
-    let mut plot = div()
+    let shown = graph.axes().map(|automatic| chart.control.scales(automatic));
+    let lines = shown
+        .as_ref()
+        .map_or_else(Vec::new, |shown| lines_in(graph, shown, columns));
+    let plot = div()
         .id(SharedString::from(format!("fft-graph-{index}-plot")))
         .absolute()
         .left(px(PLOT_LEFT))
@@ -1641,49 +1678,33 @@ fn graph_element(
         .border_1()
         .border_color(rgb(theme::BORDER))
         .bg(rgb(theme::BG))
-        .child(
-            canvas(
-                move |laid_out, _window, _cx| {
-                    let mut all = cell.borrow_mut();
-                    if all.len() <= index {
-                        all.resize(index + 1, None);
-                    }
-                    if let Some(slot) = all.get_mut(index) {
-                        *slot = Some(laid_out);
-                    }
-                },
-                |_bounds, (), _window, _cx| {},
-            )
-            .absolute()
-            .size_full(),
+        .child(crate::plotline::element(lines.clone()));
+    // Copy's and Save Image As...'s picture: the plot, the title over it, the x title and the
+    // legend under it.
+    let picture = || {
+        let names: Vec<&str> = graph
+            .curves
+            .iter()
+            .map(|curve| curve.name.as_str())
+            .collect();
+        Picture::of(
+            (plot_width, plot_height),
+            &lines,
+            std::slice::from_ref(&graph.title),
+            &[graph.x_title.to_owned(), names.join("   ")],
         )
-        .on_mouse_move(
-            cx.listener(move |this, event: &gpui::MouseMoveEvent, _window, cx| {
-                let (x, y) = (f32::from(event.position.x), f32::from(event.position.y));
-                if let Some(ui) = access(this) {
-                    let at = ui.plot_point(index, x, y);
-                    if ui.hover(at) {
-                        cx.notify();
-                    }
-                }
-            }),
-        );
-    plot = plot.child(crate::plotline::element(graph_lines(graph, columns)));
-    if let Some(text) = tooltip {
-        plot = plot.child(
-            crate::probe::measured(format!("fft-graph-{index}-tooltip"), div())
-                .absolute()
-                .left(px(4.0))
-                .top(px(4.0))
-                .px_1()
-                .border_1()
-                .border_color(rgb(theme::BORDER))
-                .bg(rgb(theme::PANEL))
-                .text_xs()
-                .text_color(rgb(theme::TEXT))
-                .child(text.to_owned()),
-        );
-    }
+    };
+    let plot = zedgraph::attach(
+        plot,
+        chart,
+        shown,
+        point_text(graph, chart),
+        picture,
+        &format!("fft-graph-{index}"),
+        move |this: &mut MissionPlanner| access(this).and_then(|ui| ui.chart_mut(index)),
+        Hooks::NONE,
+        cx,
+    );
     let mut legend = div()
         .absolute()
         .left(px(PLOT_LEFT))
@@ -1772,8 +1793,6 @@ pub fn dialog(
 ) -> AnyElement {
     let size = window.viewport_size();
     let idle = !ui.is_running();
-    let tooltip = ui.tooltip();
-    let hovered = ui.hover.map(|(index, _, _)| index);
     let (px_, py_, pw, ph) = PANEL_AT;
     let mut flow = crate::probe::measured("fft-panel", div())
         .id("fft-panel")
@@ -1787,20 +1806,9 @@ pub fn dialog(
         .content_start()
         .overflow_y_scroll()
         .border_1()
-        .border_color(rgb(theme::BORDER))
-        .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
-            if !hovered
-                && let Some(ui) = access(this)
-                && ui.hover(None)
-            {
-                cx.notify();
-            }
-        }));
-    for (index, graph) in ui.graphs().enumerate() {
-        let tip = (hovered == Some(index))
-            .then_some(tooltip.as_deref())
-            .flatten();
-        flow = flow.child(graph_element(graph, index, tip, &ui.bounds, access, cx));
+        .border_color(rgb(theme::BORDER));
+    for (index, (graph, chart)) in ui.charted().enumerate() {
+        flow = flow.child(graph_element(graph, chart, index, access, cx));
     }
     let mut client = div()
         .relative()

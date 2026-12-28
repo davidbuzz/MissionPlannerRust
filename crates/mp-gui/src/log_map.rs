@@ -451,8 +451,9 @@ fn draw_text(map: &mut Pixmap, text: &str) {
 }
 
 /// The bytes of `SystemFonts.DefaultFont`: Microsoft Sans Serif where it is installed, fontconfig's
-/// answer for it elsewhere; in a web page, the page's own font.
-fn default_font() -> Option<Vec<u8>> {
+/// answer for it elsewhere; in a web page, the page's own font. A graph's picture writes its words
+/// in it too (`crate::plotline::zedgraph`).
+pub(crate) fn default_font() -> Option<Vec<u8>> {
     #[cfg(target_family = "wasm")]
     {
         Some(crate::page_fonts::FONTS[0].to_vec())

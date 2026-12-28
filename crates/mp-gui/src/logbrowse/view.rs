@@ -29,6 +29,9 @@
 //! `zg1_ZoomEvent` answers by redrawing the labels and the map. Adding a curve zooms out all
 //! the way (`ZoomOutAll`), which is where a new log's first plot starts from.
 //!
+//! The zoom itself is every graph's, [`mp_chart::zoom`]; this is the log browser's axes as it
+//! sees them - the x axis, a left axis for each unit and the right axis - and the point search.
+//!
 //! No gpui here: the screen hands over where the pointer is as a fraction of the plotting area.
 //! `// C#: ExtLibs/ZedGraph/ZedGraph/ZedGraphControl.Events.cs:393-480, 839-1060, 1232-1330;
 //! ExtLibs/ZedGraph/ZedGraph/ZedGraphControl.ContextMenu.cs:130-200, 600-800;
@@ -41,14 +44,12 @@ use std::collections::BTreeMap;
 
 use mp_chart::Range;
 
-/// `ZoomStepFraction`: a wheel notch changes each range by a tenth.
-pub const ZOOM_STEP: f64 = 0.1;
-
-/// A drag must cover more than this many pixels each way to zoom: `HandleZoomFinish`.
-pub const DRAG_MINIMUM: f32 = 4.0;
+/// What pushed a state onto the zoom stack: `ZoomState.StateType`.
+#[cfg(test)]
+pub use mp_chart::zoom::Kind;
 
 /// How near a point must be to the pointer to be shown: `GraphPane.Default.NearestTol`.
-pub const NEAREST_TOLERANCE: f64 = 7.0;
+pub const NEAREST_TOLERANCE: f64 = mp_chart::zoom::NEAREST_TOLERANCE;
 
 /// The ranges every axis shows.
 #[derive(Debug, Clone, PartialEq)]
@@ -61,9 +62,17 @@ pub struct Scales {
     pub right: Option<Range>,
 }
 
-impl Scales {
+impl mp_chart::zoom::Axes for Scales {
+    fn x(&self) -> (f64, f64) {
+        self.x
+    }
+
+    fn set_x(&mut self, x: (f64, f64)) {
+        self.x = x;
+    }
+
     /// Every y range, left then right, for a change applied to all of them.
-    fn each_y(&mut self, mut change: impl FnMut(&mut Range)) {
+    fn each_y(&mut self, change: &mut dyn FnMut(&mut Range)) {
         for range in self.left.values_mut() {
             change(range);
         }
@@ -73,223 +82,12 @@ impl Scales {
     }
 }
 
-/// What pushed a state onto the zoom stack: `ZoomState.StateType`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    /// A rectangle dragged, or Set Scale to Default.
-    Zoom,
-    /// The wheel.
-    WheelZoom,
-    /// A pan.
-    Pan,
-}
-
-impl Kind {
-    /// The context menu's first undo item, named for what it undoes.
-    /// `// C#: ExtLibs/ZedGraph/ZedGraph/ZedGraphControl.ContextMenu.cs:160-178;
-    /// ExtLibs/ZedGraph/ZedGraph/ZedGraphLocale.resx`
-    #[must_use]
-    pub const fn undo_text(self) -> &'static str {
-        match self {
-            Self::Zoom | Self::WheelZoom => "Un-Zoom",
-            Self::Pan => "Un-Pan",
-        }
-    }
-}
-
 /// The chart's zoom: the ranges shown, if the user has chosen any, and how to get back.
 ///
 /// `None` is ZedGraph's automatic scaling - every axis fitted to what is plotted - which is where
 /// a chart starts and where Set Scale to Default returns it.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Zoom {
-    /// The ranges shown, or `None` for automatic.
-    current: Option<Scales>,
-    /// `ZoomStack`: what each zoom replaced, the latest last.
-    stack: Vec<(Option<Scales>, Kind)>,
-    /// A pan under way: the ranges it started from, and the pointer's last place.
-    panning: Option<(Option<Scales>, (f64, f64))>,
-}
-
-impl Zoom {
-    /// The ranges shown, given what automatic scaling would show.
-    #[must_use]
-    pub fn scales(&self, automatic: Scales) -> Scales {
-        self.current.clone().unwrap_or(automatic)
-    }
-
-    /// Whether the user has zoomed or panned.
-    #[must_use]
-    pub const fn is_zoomed(&self) -> bool {
-        self.current.is_some()
-    }
-
-    /// What the context menu's first undo item would undo, if anything.
-    #[must_use]
-    pub fn top(&self) -> Option<Kind> {
-        self.stack.last().map(|(_, kind)| *kind)
-    }
-
-    /// How deep the stack is.
-    #[must_use]
-    pub fn depth(&self) -> usize {
-        self.stack.len()
-    }
-
-    /// `ZoomOutAll` after a curve is added, and a cleared chart: automatic scaling, no stack.
-    pub fn reset(&mut self) {
-        *self = Self::default();
-    }
-
-    /// A rectangle dragged from one place to another, each a fraction of the plotting area
-    /// across and down, on an area `width` by `height` pixels. Smaller than five pixels either
-    /// way it is a click, and nothing changes; otherwise every axis shows what the rectangle
-    /// covered. True when it zoomed.
-    /// `// C#: ExtLibs/ZedGraph/ZedGraph/ZedGraphControl.Events.cs:1232-1330`
-    pub fn drag_zoom(
-        &mut self,
-        automatic: Scales,
-        from: (f64, f64),
-        to: (f64, f64),
-        size: (f32, f32),
-    ) -> bool {
-        let (width, height) = (f64::from(size.0), f64::from(size.1));
-        let (from, to) = (clamp_unit(from), clamp_unit(to));
-        if (to.0 - from.0).abs() * width <= f64::from(DRAG_MINIMUM)
-            || (to.1 - from.1).abs() * height <= f64::from(DRAG_MINIMUM)
-        {
-            return false;
-        }
-        let before = self.current.clone();
-        let mut scales = self.scales(automatic);
-        let at = |range: (f64, f64), fraction: f64| fraction.mul_add(range.1 - range.0, range.0);
-        let (x1, x2) = (at(scales.x, from.0), at(scales.x, to.0));
-        scales.x = (x1.min(x2), x1.max(x2));
-        // Down the screen is down the axis.
-        scales.each_y(|range| {
-            let y1 = (1.0 - from.1).mul_add(range.high - range.low, range.low);
-            let y2 = (1.0 - to.1).mul_add(range.high - range.low, range.low);
-            *range = Range {
-                low: y1.min(y2),
-                high: y1.max(y2),
-            };
-        });
-        self.stack.push((before, Kind::Zoom));
-        self.current = Some(scales);
-        true
-    }
-
-    /// A wheel notch: towards the user zooms out, away zooms in, every axis about the middle of
-    /// its range, as `IsZoomOnMouseCenter` is false.
-    /// `// C#: ExtLibs/ZedGraph/ZedGraph/ZedGraphControl.Events.cs:839-876, 900-1000`
-    pub fn wheel(&mut self, automatic: Scales, towards_user: bool) {
-        let fraction = 1.0 + if towards_user { 1.0 } else { -1.0 } * ZOOM_STEP;
-        let before = self.current.clone();
-        let mut scales = self.scales(automatic);
-        let scale = |low: f64, high: f64| {
-            let centre = f64::midpoint(low, high);
-            let half = (high - low) * fraction / 2.0;
-            (centre - half, centre + half)
-        };
-        scales.x = scale(scales.x.0, scales.x.1);
-        scales.each_y(|range| {
-            let (low, high) = scale(range.low, range.high);
-            *range = Range { low, high };
-        });
-        self.stack.push((before, Kind::WheelZoom));
-        self.current = Some(scales);
-    }
-
-    /// Ctrl and a left press, or a middle press: a pan starts where the pointer is.
-    pub fn begin_pan(&mut self, at: (f64, f64)) {
-        self.panning = Some((self.current.clone(), at));
-    }
-
-    /// Whether a pan is under way.
-    #[must_use]
-    pub const fn is_panning(&self) -> bool {
-        self.panning.is_some()
-    }
-
-    /// The pointer moved during a pan: every axis moves with it.
-    /// `// C#: ExtLibs/ZedGraph/ZedGraph/ZedGraphControl.Events.cs:1004-1050`
-    pub fn pan_to(&mut self, automatic: Scales, at: (f64, f64)) {
-        let Some((_, last)) = self.panning.as_mut() else {
-            return;
-        };
-        let (dx, dy) = (last.0 - at.0, last.1 - at.1);
-        *last = at;
-        let mut scales = self.scales(automatic);
-        let shift_x = dx * (scales.x.1 - scales.x.0);
-        scales.x = (scales.x.0 + shift_x, scales.x.1 + shift_x);
-        scales.each_y(|range| {
-            // Down the screen is down the axis, so dragging down moves the range up.
-            let shift = -dy * (range.high - range.low);
-            *range = Range {
-                low: range.low + shift,
-                high: range.high + shift,
-            };
-        });
-        self.current = Some(scales);
-    }
-
-    /// The pan's button came up: if anything moved, what it started from goes on the stack.
-    /// True when it pushed, which is when `ZoomEvent` is raised.
-    /// `// C#: ExtLibs/ZedGraph/ZedGraph/ZedGraphControl.Events.cs:1052-1068`
-    pub fn end_pan(&mut self) -> bool {
-        let Some((before, _)) = self.panning.take() else {
-            return false;
-        };
-        if before == self.current {
-            return false;
-        }
-        self.stack.push((before, Kind::Pan));
-        true
-    }
-
-    /// Un-Zoom, Un-Pan: back one step. False, and nothing done, with an empty stack - the item
-    /// is disabled then.
-    pub fn undo(&mut self) -> bool {
-        let Some((before, _)) = self.stack.pop() else {
-            return false;
-        };
-        self.current = before;
-        true
-    }
-
-    /// Undo All Zoom/Pan: back to what was shown before the first step.
-    pub fn undo_all(&mut self) -> bool {
-        if self.stack.is_empty() {
-            return false;
-        }
-        let first = self.stack.swap_remove(0);
-        self.stack.clear();
-        self.current = first.0;
-        true
-    }
-
-    /// `GoToSample`'s `movegraph`: the x axis centred on a value, its span kept - set straight on
-    /// the scale, with nothing pushed and no `ZoomEvent`.
-    /// `// C#: Log/LogBrowse.cs:3497-3503`
-    pub fn centre_x(&mut self, shown: Scales, x: f64) {
-        let mut scales = shown;
-        let half = (scales.x.1 - scales.x.0) / 2.0;
-        scales.x = (x - half, x + half);
-        self.current = Some(scales);
-    }
-
-    /// Set Scale to Default: automatic scaling again, the old ranges pushed so Un-Zoom brings
-    /// them back.
-    /// `// C#: ExtLibs/ZedGraph/ZedGraph/ZedGraphControl.ContextMenu.cs:638-700`
-    pub fn set_default(&mut self) {
-        let before = self.current.take();
-        self.stack.push((before, Kind::Zoom));
-    }
-}
-
-fn clamp_unit((x, y): (f64, f64)) -> (f64, f64) {
-    (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0))
-}
+#[cfg(test)]
+pub type Zoom = mp_chart::zoom::Zoom<Scales>;
 
 /// One curve as the point search sees it: its samples, their time order, and the y range it is
 /// drawn against.
@@ -524,10 +322,10 @@ mod tests {
     #[test]
     fn the_wheel_zooms_about_the_middle() {
         let mut zoom = Zoom::default();
-        zoom.wheel(automatic(), false);
+        zoom.wheel(automatic(), false, (0.5, 0.5));
         let scales = zoom.scales(automatic());
         assert!((scales.x.0 - 5.0).abs() < 1e-9 && (scales.x.1 - 95.0).abs() < 1e-9);
-        zoom.wheel(automatic(), true);
+        zoom.wheel(automatic(), true, (0.5, 0.5));
         let scales = zoom.scales(automatic());
         assert!((scales.x.0 - 0.5).abs() < 1e-9 && (scales.x.1 - 99.5).abs() < 1e-9);
         assert_eq!(zoom.depth(), 2);
@@ -560,16 +358,16 @@ mod tests {
         let mut zoom = Zoom::default();
         assert!(!zoom.undo());
         assert!(!zoom.undo_all());
-        zoom.wheel(automatic(), false);
+        zoom.wheel(automatic(), false, (0.5, 0.5));
         let first = zoom.scales(automatic());
-        zoom.wheel(automatic(), false);
+        zoom.wheel(automatic(), false, (0.5, 0.5));
         assert!(zoom.undo());
         assert_eq!(zoom.scales(automatic()), first);
-        zoom.wheel(automatic(), false);
+        zoom.wheel(automatic(), false, (0.5, 0.5));
         assert!(zoom.undo_all());
         assert!(!zoom.is_zoomed());
         assert_eq!(zoom.depth(), 0);
-        zoom.wheel(automatic(), false);
+        zoom.wheel(automatic(), false, (0.5, 0.5));
         zoom.set_default();
         assert!(!zoom.is_zoomed());
         assert_eq!(zoom.depth(), 2);

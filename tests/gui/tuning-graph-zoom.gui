@@ -1,0 +1,64 @@
+# The flight screen's tuning graph zooms, pans and has its context menu as zg1 has them: ZedGraph's
+# defaults, which FlightData leaves alone (GCSViews/FlightData.Designer.cs:2503-2514;
+# ExtLibs/ZedGraph/ZedGraph/ZedGraphControl.cs:89-244), through the one piece every graph shares
+# (crates/mp-gui/src/plotline/zedgraph.rs, crates/mp-chart/src/zoom.rs).
+#
+# The claims: a wheel notch away from the user narrows every axis a tenth about its middle and goes
+# on the zoom stack (ZedGraphControl.Events.cs:839-1011) - the step's spans 900 thousandths of what
+# was shown; a left drag over the middle half of the plot zooms every axis to the rectangle
+# (:1232-1351) - about 500 thousandths; the right-click menu is Copy, Save Image As..., Show Point
+# Values and the undos, all enabled with a stack (ZedGraphControl.ContextMenu.cs:118-208), its
+# Un-Zoom back a step and Undo All Zoom/Pan back to automatic scaling (:781-887). ZedGraphTimer
+# puts a zoomed x axis back on the rolling window as the time passes (FlightData.cs:5454-5461), so
+# the y axis's range is the zoom's to check.
+#
+# Plays the recorded copter flight, so it needs no vehicle. Run from the repository root:
+#   tools/gui-test.sh tests/gui/tuning-graph-zoom.gui -- file:testdata/mavlink/autotest.tlog
+#
+# Headless lavapipe run: ~10.1 s.
+
+screen fly
+window 1600x1200
+budget 15
+expect fly.playback.playing true
+click tuning-show
+expect tuning.visible true
+expect tuning.samples > 10
+expect tuning.chart.zoom.depth 0
+expect tuning.chart.zoom.y auto
+expect tuning.chart.menu false
+
+# The wheel, away from the user: a tenth narrower on every axis.
+scroll tuning-chart up 1
+expect tuning.chart.zoom.depth 1
+expect tuning.chart.zoom.undo Un-Zoom
+expect tuning.chart.zoom.step.x 900
+expect tuning.chart.zoom.step.y 900
+expect tuning.chart.zoom.y ~ ,
+
+# A rectangle over the middle half of the plot: half the span on each axis.
+drag tuning-chart@0.25x0.25 tuning-chart@0.75x0.75
+expect tuning.chart.zoom.depth 2
+expect tuning.chart.zoom.dragging false
+expect tuning.chart.zoom.step.x > 450
+expect tuning.chart.zoom.step.x < 550
+expect tuning.chart.zoom.step.y > 450
+expect tuning.chart.zoom.step.y < 550
+
+# The menu: every item enabled with a stack; Un-Zoom goes back a step.
+click tuning-chart:right
+expect tuning.chart.menu true
+expect tuning.chart.menu.items copy,save_as,show_val,unzoom,undo_all,set_default
+click tuning-chart-menu-unzoom
+expect tuning.chart.menu false
+expect tuning.chart.zoom.depth 1
+# Back to the wheel's y axis: about twice the rectangle's.
+expect tuning.chart.zoom.step.y > 1800
+expect tuning.chart.zoom.step.y < 2200
+
+# Undo All Zoom/Pan: automatic again, nothing to undo.
+click tuning-chart:right
+click tuning-chart-menu-undo_all
+expect tuning.chart.zoom.depth 0
+expect tuning.chart.zoom.y auto
+expect tuning.chart.zoom.undo none

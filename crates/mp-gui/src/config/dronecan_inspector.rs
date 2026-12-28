@@ -70,6 +70,7 @@ use web_time::{Duration, Instant};
 use gpui::{
     AnyElement, Context, FocusHandle, KeyDownEvent, SharedString, Window, div, prelude::*, px, rgb,
 };
+use mp_chart::zoom::{Plain, Settings};
 use mp_dronecan::dsdl::{Message, NumericValue, Value};
 use mp_dronecan::node::Received;
 use mp_link::inspector::PacketInspector;
@@ -78,6 +79,7 @@ use mp_mission::dotnet::{format_f64, general_f32};
 use super::mavlink_inspector::{self as mavi, Curves, Node, Row, Y_TITLE};
 use super::optional::{InputBox, at, button, input_box};
 use crate::MissionPlanner;
+use crate::plotline::zedgraph::Chart;
 use crate::textfield::KeyOutcome;
 use crate::ui::theme;
 
@@ -653,6 +655,9 @@ pub struct Graph {
     /// The curves as the timer last drew them.
     pub shown: Curves,
     next_draw: Instant,
+    /// `zg1`'s zoom, pan and menu: `new ZedGraphControl()`'s, at ZedGraph's defaults.
+    /// `// C#: Controls/DroneCANInspector.cs:358`
+    pub chart: Chart<Plain>,
 }
 
 impl Graph {
@@ -665,6 +670,7 @@ impl Graph {
             data: curves.clone(),
             shown: curves,
             next_draw: now + GRAPH_EVERY,
+            chart: Chart::new(Settings::ZEDGRAPH),
         }
     }
 
@@ -1214,6 +1220,9 @@ pub fn record_facts(inspector: Option<&Inspector>, opened: usize) {
                 .map(|curve| curve.points.len())
                 .sum::<usize>(),
         );
+        graph
+            .chart
+            .record_facts(&format!("config.dronecan.inspector.graph.{index}"));
     }
     let subscriber = inspector.subscriber.as_ref();
     record("config.dronecan.subscriber.window", subscriber.is_some());
@@ -1579,6 +1588,12 @@ pub fn overlay(
             Y_TITLE,
             &graph.shown,
             graph.ranges(),
+            &graph.chart,
+            move |this: &mut MissionPlanner| {
+                access(this)
+                    .and_then(|inspector| inspector.graphs.get_mut(index))
+                    .map(|graph| &mut graph.chart)
+            },
             move |this| {
                 if let Some(inspector) = access(this) {
                     inspector.close_graph(index);

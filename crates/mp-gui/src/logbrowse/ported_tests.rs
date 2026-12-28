@@ -243,7 +243,7 @@ fn the_map_draws_every_route_of_the_stretch_charted() {
 fn the_chart_zooms_pans_and_undoes() {
     let mut browse = opened(&damaged());
     // Laid out as the screen lays it out, so a drag has a size in pixels.
-    browse.chart_bounds.set(Some(Bounds {
+    browse.chart.set_bounds(Some(Bounds {
         origin: gpui::point(px(0.0), px(0.0)),
         size: gpui::size(px(400.0), px(PLOT_HEIGHT)),
     }));
