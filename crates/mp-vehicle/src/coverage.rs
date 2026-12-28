@@ -3095,7 +3095,7 @@ mod tests {
     use super::*;
 
     /// Where the committed report lives, relative to this crate.
-    const REPORT: &str = "../../docs/coverage/currentstate.md";
+    const REPORT: &str = "../../ledger/coverage/currentstate.md";
 
     /// This crate's source, for checking that a claimed field or method exists.
     const SOURCES: &[&str] = &[
@@ -3453,14 +3453,14 @@ mod tests {
         let committed = mp_os::fs::read_to_string(&path).unwrap_or_default();
         assert!(
             committed == report(),
-            "docs/coverage/currentstate.md is stale; run \
+            "ledger/coverage/currentstate.md is stale; run \
              `cargo test -p mp-vehicle coverage -- --ignored update_report`"
         );
     }
 
     /// Rewrites the report. Run on purpose, not on every test.
     #[test]
-    #[ignore = "writes docs/coverage/currentstate.md"]
+    #[ignore = "writes ledger/coverage/currentstate.md"]
     fn update_report() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(REPORT);
         mp_os::fs::write(&path, report()).expect("write the report");

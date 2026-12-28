@@ -111,5 +111,6 @@ python3 tools/release/check-github.py
 python3 tools/release/sandbox-update-test.py --channel both
 ```
 
-See also: `DEV_MACOS.md`, `win10_vm_setup.md`, `how_to_do_a_beta_or_release.md`, `updates.md`,
-and `web/README.md`.
+See also: [DEV_MACOS.md](DEV_MACOS.md), [win10_vm_setup.md](win10_vm_setup.md),
+[how_to_do_a_beta_or_release.md](how_to_do_a_beta_or_release.md),
+[perf.md](perf.md), and [../../web/README.md](../../web/README.md).

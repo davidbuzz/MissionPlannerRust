@@ -329,7 +329,7 @@ jobs:
             echo "Built:    $(date -u +%Y-%m-%d) on macOS $(sw_vers -productVersion), $(rustc --version)"
             echo "Command:  LZMA_API_STATIC=1 cargo build --release -p mp-gui --bin planner, once per"
             echo "          architecture (aarch64-apple-darwin, x86_64-apple-darwin), joined by lipo,"
-            echo "          then strip; DEV_MACOS.md in the source describes the process"
+            echo "          then strip; docs/dev/DEV_MACOS.md in the source describes the process"
             echo "Links:    macOS's own frameworks and /usr/lib only (no Homebrew library)"
             echo "Plugins:  the ten plugins Mission Planner ships are built into the planner"
             echo
@@ -444,7 +444,7 @@ jobs:
             echo "and licensed under the GNU General Public License version 3; its source is this repository at"
             echo "${TAG} (commit ${GITHUB_SHA})."
             echo
-            echo "update.json is the manifest the planner's own update reads (updates.md)."
+            echo "update.json is the manifest the planner's own update reads (docs/dev/how_to_do_a_beta_or_release.md)."
           } > ../notes.md
           cat ../notes.md
       - name: Publish, the manifest last

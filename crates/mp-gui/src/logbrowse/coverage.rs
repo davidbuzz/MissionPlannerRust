@@ -517,7 +517,7 @@ mod tests {
     use super::*;
 
     /// Where the committed report lives, relative to this crate.
-    const REPORT: &str = "../../docs/coverage/logbrowse.md";
+    const REPORT: &str = "../../ledger/coverage/logbrowse.md";
 
     /// The log browser's source, for checking that a claimed id or function exists.
     const SOURCES: &[&str] = &[
@@ -635,14 +635,14 @@ mod tests {
         let committed = mp_os::fs::read_to_string(&path).unwrap_or_default();
         assert!(
             committed == report(),
-            "docs/coverage/logbrowse.md is stale; run `cargo test -p mp-gui logbrowse::coverage \
+            "ledger/coverage/logbrowse.md is stale; run `cargo test -p mp-gui logbrowse::coverage \
              -- --ignored update_report`"
         );
     }
 
     /// Rewrites the report. Run on purpose, not on every test.
     #[test]
-    #[ignore = "writes docs/coverage/logbrowse.md"]
+    #[ignore = "writes ledger/coverage/logbrowse.md"]
     fn update_report() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(REPORT);
         mp_os::fs::write(&path, report()).expect("write the report");

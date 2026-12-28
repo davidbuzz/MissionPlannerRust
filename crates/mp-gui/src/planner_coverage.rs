@@ -1044,7 +1044,7 @@ mod tests {
     use crate::plan::{MAP_MENU, MenuEntry, menu_entries};
 
     /// Where the committed report lives, relative to this crate.
-    const REPORT: &str = "../../docs/coverage/flightplanner.md";
+    const REPORT: &str = "../../ledger/coverage/flightplanner.md";
 
     /// This crate's source, for checking that a claimed id or function exists.
     const SOURCES: &[&str] = &[
@@ -1340,13 +1340,13 @@ mod tests {
         let committed = mp_os::fs::read_to_string(&path).unwrap_or_default();
         assert!(
             committed == report(),
-            "docs/coverage/flightplanner.md is stale; run `cargo test -p mp-gui planner_coverage -- --ignored update_report`"
+            "ledger/coverage/flightplanner.md is stale; run `cargo test -p mp-gui planner_coverage -- --ignored update_report`"
         );
     }
 
     /// Rewrites the report. Run on purpose, not on every test.
     #[test]
-    #[ignore = "writes docs/coverage/flightplanner.md"]
+    #[ignore = "writes ledger/coverage/flightplanner.md"]
     fn update_report() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(REPORT);
         mp_os::fs::write(&path, report()).expect("write the report");

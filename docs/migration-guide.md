@@ -2,9 +2,9 @@
 
 For a pilot who has flown with Mission Planner (the C# application) and is starting this one. It
 is the same ground station - the screens, the words on them, the files it reads and writes - with
-the differences below. Where a thing is not here yet, `NOT_DONE_YET_MATRIX.md` says so and in what
-order it is coming; `ledger/ledger.csv` has every one of Mission Planner's source files and what
-became of it.
+the differences below. Where a thing is not here yet, `docs/dev/NOT_DONE_YET_MATRIX.md` says so and
+in what order it is coming; `ledger/ledger.csv` has every one of Mission Planner's source files and
+what became of it.
 
 ## Installing
 
@@ -75,12 +75,12 @@ download.
 ## Updates
 
 The HELP screen's *Check for Updates* and *Check for BETA Updates* are there, and CONFIG >
-Planner's *Beta Updates*, but the update behind them is this planner's own (`updates.md`), not
-Mission Planner's:
+Planner's *Beta Updates*, but the update behind them is this planner's own
+(`docs/dev/how_to_do_a_beta_or_release.md`), not Mission Planner's:
 
-- It reads this project's releases on GitHub, not firmware.ardupilot.org. The stable channel is
-  the newest release; the beta is one rolling build of the main branch, made when the project
-  publishes one.
+- It reads this project's releases on GitHub, not firmware.ardupilot.org. Each stable release is its
+  own versioned and dated GitHub Release (marked Latest); each beta is published as its own dated
+  pre-release on GitHub, with the `beta` pre-release pointer always pointing to the newest one.
 - The question says what is offered - "Update Found: 0.0.1 to 0.0.2" - and its ChangeLog link
   goes to the release's page. The beta button asks too, where Mission Planner's updates at once.
   Holding Control on it does nothing: there is no master channel.
@@ -105,12 +105,9 @@ none set, the report is kept and the status line says where.
 
 ## The command line
 
-There is none for pilots. `headless-planner`, built from the source, does some of what the screens
-do without a window - watch and record a link, read and write parameters and missions, generate a
-survey, convert and analyse logs, download logs over MAVFTP, describe firmware and the board on a
-port, query terrain (`headless-planner --help` lists it) - but it is an internal testing tool, not
-part of the application, and no release or package carries it (the owner, 2026-10-04). It flashes
-no firmware: that is done from SETUP's Install Firmware page, where the board is on screen.
+There is no command-line client for pilots — `planner` is the graphical application, and firmware
+flashing is done from SETUP's Install Firmware page, where the board is on screen. Internal
+developer/testing CLI tools are documented in `docs/dev/DEV_TIPS.md`.
 
 ## Not here
 
@@ -119,4 +116,4 @@ the program instead, and the shipped ones are ported and built in. Python script
 (RustPython); a script that does `import clr` is given the objects Mission Planner's scripts use -
 `MAV`, `MainV2`, the screens, `Ports`, `Joystick` - and stops, with the name, at a .NET member that
 is not there. Pages and windows not yet ported are listed in
-`NOT_DONE_YET_MATRIX.md`; the matrix is the order they come in.
+`docs/dev/NOT_DONE_YET_MATRIX.md`; the matrix is the order they come in.

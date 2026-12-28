@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Launches a GUI binary, waits for its window, screenshots it, and leaves it up for a while.
 #
-# Screenshots are the progress report for GUI work (DELIVERABLES.md Deliverable 6/D7): each deliverable that
-# changes what the user sees gets one, committed under docs/progress/.
+# Screenshots are saved under target/screenshots/ by default (override by moving/copying to
+# docs/readme/ when updating README screenshots).
 #
 # usage: tools/screenshot.sh <output-name> [seconds-visible] [-- <binary args>]
 #
@@ -41,7 +41,8 @@ shift 2 2>/dev/null || shift 1
 [ "${1:-}" = "--" ] && shift
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-OUT="$ROOT/docs/progress/$NAME.png"
+mkdir -p "$ROOT/target/screenshots"
+OUT="$ROOT/target/screenshots/$NAME.png"
 BIN="$ROOT/target/debug/planner"
 WINDOW_TITLE="MissionPlannerRust"
 
