@@ -3,7 +3,7 @@
 Every named control on every screen and page of the planner clicked, and whatever each click
 reveals (drop-downs, dialogs, menus, sub-forms) explored too, three levels deep; the maps
 right-clicked; the HELP text's shortcuts pressed; rows scrolled into sight. Each click is judged
-on what a user could see. The plan and its reasons: `docs/click-everything.md`.
+on what a user could see.
 
     tools/gui-crawl/run.sh             the whole crawl, three to four hours: out/report.md
     tools/gui-crawl/selftest.sh        its guards; HELP alone, its known verdicts checked; a
@@ -39,8 +39,7 @@ own - the output windows' Connect, the MAVLink Mirror's Write and Go, DroneCAN's
 Radio, the serial passthrough, the video - and the planners run offline with a made-up firmware
 device, so no firmware page opens a real serial port. `selftest.sh` checks these guards first.
 
-The first full run and what its faults were: `docs/click-report.md` (2026-10-15). What it cannot
-do yet, each found there: answer a chain of boxes (Auth Keys' Add asks three questions before
+Known limitations (found in the 2026-10-15 full crawl): answering a chain of boxes (Auth Keys' Add asks three questions before
 Use can be reached), step a number up before down, pick another radio button before clicking the
 checked one, drag a map, press F2 from another screen, and leave the SITL's parameters as it
 found them (its click on Frame Type's Tri dimmed the frame types for the rest of that crawl).

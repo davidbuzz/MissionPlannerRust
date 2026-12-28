@@ -136,10 +136,7 @@ def main():
         for file in sorted(files)
         if file.endswith(kind)
     ]
-    sources += [
-        os.path.join(ROOT, doc)
-        for doc in ("docs/dev/NOT_DONE_YET_MATRIX.md", "docs/dev/DELIVERABLES.md")
-    ]
+    sources += [os.path.join(ROOT, "docs/dev/PLAN.md")]
     for source in sources:
         with open(source, encoding="utf-8") as f:
             text = f.read()

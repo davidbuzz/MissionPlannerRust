@@ -17,9 +17,7 @@ Automated C# parity bookkeeping (`ledger.csv` and test-enforced coverage reports
 
 ## Project tracking
 
-- [NOT_DONE_YET_MATRIX.md](NOT_DONE_YET_MATRIX.md) — active priority queue of remaining work
-- [DELIVERABLES.md](DELIVERABLES.md) — 21 core deliverables and definitions of done
-- [PLAN.md](PLAN.md) — original engineering plan and porting history
+- [PLAN.md](PLAN.md) — active work queue, 21 core deliverables & performance targets, and owner decisions (D1–D30)
 
 ## Architecture notes & historical logs
 
@@ -27,7 +25,5 @@ Automated C# parity bookkeeping (`ledger.csv` and test-enforced coverage reports
 - [How_much_of_zed_ecosystem_are_we_using.md](How_much_of_zed_ecosystem_are_we_using.md) — dependency audit of `gpui` / Zed crates
 - [win10_vm_setup.md](win10_vm_setup.md) — local VirtualBox `tiny10` setup notes (superseded by CI for routine builds)
 - [wasm_sitl_notes.md](wasm_sitl_notes.md) — ArduPilot WASM SITL build commands (see also [tools/sitl/wasm/README.md](../../tools/sitl/wasm/README.md))
-- [click-everything.md](click-everything.md) & [click-report.md](click-report.md) — automated GUI click-crawler plan and first crawl report
-- [ledger-audit.md](ledger-audit.md) — 2026-10-16 porting ledger audit
-- [audit-2026-09-25.md](audit-2026-09-25.md) — 2026-09-25 snapshot audit of README/DELIVERABLES claims
+- [audit-2026-09-25.md](audit-2026-09-25.md) — 2026-09-25 snapshot audit of README/deliverables claims
 - [progress/](progress/README.md) — early Day-1 (2026-09-23) prototype screenshots

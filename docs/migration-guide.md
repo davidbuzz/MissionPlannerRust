@@ -2,9 +2,9 @@
 
 For a pilot who has flown with Mission Planner (the C# application) and is starting this one. It
 is the same ground station - the screens, the words on them, the files it reads and writes - with
-the differences below. Where a thing is not here yet, `docs/dev/NOT_DONE_YET_MATRIX.md` says so and
-in what order it is coming; `ledger/ledger.csv` has every one of Mission Planner's source files and
-what became of it.
+the differences below. Where a thing is not here yet, `docs/dev/PLAN.md` says so and in what order
+it is coming; `ledger/ledger.csv` has every one of Mission Planner's source files and what became
+of it.
 
 ## Installing
 
@@ -115,5 +115,4 @@ Mission Planner's C# plugins: this application loads WebAssembly plugins from `p
 the program instead, and the shipped ones are ported and built in. Python scripts run on Python 3
 (RustPython); a script that does `import clr` is given the objects Mission Planner's scripts use -
 `MAV`, `MainV2`, the screens, `Ports`, `Joystick` - and stops, with the name, at a .NET member that
-is not there. Pages and windows not yet ported are listed in
-`docs/dev/NOT_DONE_YET_MATRIX.md`; the matrix is the order they come in.
+is not there. Pages and windows not yet ported are listed in `docs/dev/PLAN.md`.
