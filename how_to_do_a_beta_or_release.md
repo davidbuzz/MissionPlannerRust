@@ -141,6 +141,23 @@ tools/win10/vm-run.sh updater tools/win10/updater-test.ps1
 which copies them to `C:\mp-updater-test` in the VM, runs the tests and the self-update there, and
 removes the folder.
 
+**Pre- and post-validation of GitHub's release/beta state and real CI binary sandbox update** (Linux, macOS, Windows; read-only against GitHub, never modifies or publishes anything):
+
+```
+# Validate tooling alignment, remote v* tags, Latest/beta releases, update.json, SHA256SUMS.txt,
+# and download reachability for both beta and stable streams (add --verify-hashes for full SHA-256):
+python3 tools/release/check-github.py
+
+# Fetch real CI-built GitHub binaries into target/updater-sandbox/ and prove unpack, --version,
+# tampered-hash refusal, live GitHub self-update, and .old cleanup on next start:
+python3 tools/release/sandbox-update-test.py --channel both
+
+# Save Beta #1 before publishing Beta #2, then prove unmodified Beta #1 -> live Beta #2 upgrade:
+python3 tools/release/sandbox-update-test.py --channel beta --save-archive target/release-cache/beta1.tar.gz
+# (after you run Beta #2:)
+python3 tools/release/sandbox-update-test.py --channel beta --from-archive target/release-cache/beta1.tar.gz --strict-upgrade
+```
+
 **What these do not test**, and only a real release or beta can: the workflow's own steps on
 GitHub, the release builds (these are debug builds), the planner finding a release at GitHub's
 address, the restart from the window, and a second release to update to.
@@ -275,6 +292,8 @@ development build.
 | What a run is, from how it was started | `tools/release/what.sh` |
 | `update.json`, written and checked | `tools/release/manifest.py` |
 | The release notes | `tools/release/notes.py` |
+| GitHub tags, manifests & tooling pre/post check (both streams) | `tools/release/check-github.py` |
+| Real GitHub binary sandbox self-update test (Linux/macOS/Windows) | `tools/release/sandbox-update-test.py` |
 | A real planner updating itself, as a test | `tools/release/self-update-test.py` |
 | The same in the Windows VM | `tools/win10/updater-test.ps1` |
 | The design, and what is proven where | `updates.md` |

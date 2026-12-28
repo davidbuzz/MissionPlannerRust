@@ -588,3 +588,364 @@ fn the_release_notes_are_computed_from_two_lock_files_and_their_advisories() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Write one synthetic GitHub release (its 4 platform archives, `SHA256SUMS.txt`,
+/// `RELEASE_NOTES.md`, `update.json`, and release page) into a `check-github.py --fixture` tree.
+fn write_fixture_release(
+    root: &Path,
+    channel: &str,
+    tag: &str,
+    version: &str,
+    commit: &str,
+    built: &str,
+    write_manifest: bool,
+) -> Vec<String> {
+    let dl_dir = root.join("files/releases/download").join(tag);
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let label = if channel == "beta" {
+        format!("beta-{}", &commit[..7])
+    } else {
+        tag.trim_start_matches('v').to_owned()
+    };
+    let deb_ver = if channel == "beta" {
+        format!("{version}+beta.{}", &commit[..7])
+    } else {
+        version.to_owned()
+    };
+    let files = [
+        (
+            format!("missionplanner-rust_{label}_linux-x86_64.tar.gz"),
+            format!("linux-{tag}-{commit}").into_bytes(),
+        ),
+        (
+            format!("missionplanner-rust_{deb_ver}_amd64.deb"),
+            format!("deb-{tag}-{commit}").into_bytes(),
+        ),
+        (
+            format!("missionplanner-rust_{label}_windows-x86_64.zip"),
+            format!("win-{tag}-{commit}").into_bytes(),
+        ),
+        (
+            format!("missionplanner-rust_{label}_macos-universal.tar.gz"),
+            format!("mac-{tag}-{commit}").into_bytes(),
+        ),
+    ];
+    let mut sums = String::new();
+    let mut names = Vec::new();
+    for (name, bytes) in &files {
+        std::fs::write(dl_dir.join(name), bytes).unwrap();
+        sums.push_str(&format!("{}  {name}\n", sha256_hex(bytes)));
+        names.push(name.clone());
+    }
+    std::fs::write(dl_dir.join("SHA256SUMS.txt"), &sums).unwrap();
+    names.push("SHA256SUMS.txt".to_owned());
+    if write_manifest {
+        std::fs::write(dl_dir.join("RELEASE_NOTES.md"), b"notes\n").unwrap();
+        names.push("RELEASE_NOTES.md".to_owned());
+        let dl_str = dl_dir.to_string_lossy().into_owned();
+        let out_str = dl_dir.join("update.json").to_string_lossy().into_owned();
+        let out = tool(&[
+            "write",
+            "--channel",
+            channel,
+            "--tag",
+            tag,
+            "--version",
+            version,
+            "--commit",
+            commit,
+            "--built",
+            built,
+            "--repository",
+            REPOSITORY,
+            "--dir",
+            &dl_str,
+            "--out",
+            &out_str,
+        ]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        names.push("update.json".to_owned());
+        if channel == "stable" {
+            let latest_dir = root.join("files/releases/latest/download");
+            std::fs::create_dir_all(&latest_dir).unwrap();
+            std::fs::copy(dl_dir.join("update.json"), latest_dir.join("update.json")).unwrap();
+        }
+    }
+    let page = root.join("files/releases/tag").join(tag);
+    std::fs::create_dir_all(page.parent().unwrap()).unwrap();
+    std::fs::write(&page, b"<html>release page</html>").unwrap();
+    names
+}
+
+fn fixture_release_json(tag: &str, prerelease: bool, assets: &[String]) -> serde_json::Value {
+    let list: Vec<serde_json::Value> = assets
+        .iter()
+        .map(|name| serde_json::json!({ "name": name }))
+        .collect();
+    serde_json::json!({
+        "tag_name": tag,
+        "draft": false,
+        "prerelease": prerelease,
+        "assets": list,
+    })
+}
+
+fn run_check_github(fixture: &Path, extra: &[&str]) -> (bool, String) {
+    let f = fixture.to_string_lossy().into_owned();
+    let mut args = vec!["--fixture", f.as_str()];
+    args.extend_from_slice(extra);
+    let out = tool_named("check-github.py", &args);
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.success(), combined)
+}
+
+/// `tools/release/check-github.py` validates both the `beta` and `stable` streams plus tooling
+/// alignment, and fails loudly on every drift class (stray asset, hash mismatch, wrong prerelease
+/// flag, stale Latest release, bad tag grammar, missing manifest).
+#[test]
+fn github_prevalidation_passes_on_valid_beta_and_stable_and_catches_drift() {
+    let dir = scratch("check-github");
+    let beta_commit = "89e71ed2851dfb9da0be6328c567df5e23f4a34d";
+    let stable_assets = write_fixture_release(
+        &dir,
+        "stable",
+        "v0_0_2",
+        "0.0.2",
+        COMMIT,
+        BUILT,
+        true,
+    );
+    let beta_assets = write_fixture_release(
+        &dir,
+        "beta",
+        "beta",
+        "0.0.2",
+        beta_commit,
+        "2026-11-21T03:10:00Z",
+        true,
+    );
+    let stable_json = fixture_release_json("v0_0_2", false, &stable_assets);
+    let beta_json = fixture_release_json("beta", true, &beta_assets);
+    let write_api = |releases: serde_json::Value,
+                     latest: serde_json::Value,
+                     tags: serde_json::Value| {
+        std::fs::write(dir.join("releases.json"), releases.to_string()).unwrap();
+        std::fs::write(dir.join("releases_latest.json"), latest.to_string()).unwrap();
+        std::fs::write(dir.join("tags.json"), tags.to_string()).unwrap();
+        std::fs::write(dir.join("main_sha.txt"), beta_commit).unwrap();
+    };
+    let good_tags = serde_json::json!([
+        { "name": "v0_0_2", "commit": { "sha": COMMIT } },
+        { "name": "beta", "commit": { "sha": beta_commit } },
+    ]);
+    write_api(
+        serde_json::json!([beta_json, stable_json]),
+        stable_json.clone(),
+        good_tags.clone(),
+    );
+
+    // Clean state: both beta and stable pass with --verify-hashes and --require-stable-manifest.
+    let (ok, said) = run_check_github(&dir, &["--verify-hashes", "--require-stable-manifest"]);
+    assert!(ok, "valid fixture must pass:\n{said}");
+    assert!(said.contains("0 failed"), "{said}");
+
+    // 1. Stray file left in beta release (like acsimplepids.xml).
+    let mut stray_assets = beta_assets.clone();
+    stray_assets.push("acsimplepids.xml".to_owned());
+    write_api(
+        serde_json::json!([
+            fixture_release_json("beta", true, &stray_assets),
+            stable_json
+        ]),
+        stable_json.clone(),
+        good_tags.clone(),
+    );
+    let (ok, said) = run_check_github(&dir, &[]);
+    assert!(!ok && said.contains("acsimplepids.xml"), "{said}");
+
+    // 2. beta accidentally NOT marked prerelease.
+    write_api(
+        serde_json::json!([
+            fixture_release_json("beta", false, &beta_assets),
+            stable_json
+        ]),
+        stable_json.clone(),
+        good_tags.clone(),
+    );
+    let (ok, said) = run_check_github(&dir, &[]);
+    assert!(
+        !ok && said.contains("GitHub 'beta' release exists and is marked prerelease"),
+        "{said}"
+    );
+
+    // 3. Remote has a higher v* tag than Latest (v0_0_3 exists while Latest is still v0_0_2).
+    write_api(
+        serde_json::json!([beta_json, stable_json]),
+        stable_json.clone(),
+        serde_json::json!([
+            { "name": "v0_0_2", "commit": { "sha": COMMIT } },
+            { "name": "v0_0_3", "commit": { "sha": beta_commit } },
+            { "name": "beta", "commit": { "sha": beta_commit } },
+        ]),
+    );
+    let (ok, said) = run_check_github(&dir, &[]);
+    assert!(
+        !ok && said.contains("GitHub Latest release matches highest remote v* tag"),
+        "{said}"
+    );
+
+    // 4. Bad v* tag name on remote.
+    write_api(
+        serde_json::json!([beta_json, stable_json]),
+        stable_json.clone(),
+        serde_json::json!([
+            { "name": "v0_0_2", "commit": { "sha": COMMIT } },
+            { "name": "vnext", "commit": { "sha": beta_commit } },
+            { "name": "beta", "commit": { "sha": beta_commit } },
+        ]),
+    );
+    let (ok, said) = run_check_github(&dir, &[]);
+    assert!(!ok && said.contains("vnext"), "{said}");
+
+    // Restore valid API JSON for file-level tamper checks.
+    write_api(
+        serde_json::json!([beta_json, stable_json]),
+        stable_json.clone(),
+        good_tags.clone(),
+    );
+
+    // 5. SHA256SUMS.txt disagrees with update.json.
+    let beta_sums = dir.join("files/releases/download/beta/SHA256SUMS.txt");
+    let orig_sums = std::fs::read_to_string(&beta_sums).unwrap();
+    std::fs::write(&beta_sums, orig_sums.replace('0', "1")).unwrap();
+    let (ok, said) = run_check_github(&dir, &[]);
+    assert!(!ok && said.contains("SHA256SUMS.txt agrees with update.json"), "{said}");
+    std::fs::write(&beta_sums, orig_sums).unwrap();
+
+    // 6. Tampered download bytes caught by --verify-hashes.
+    let beta_linux = dir.join(format!(
+        "files/releases/download/beta/missionplanner-rust_beta-{}_linux-x86_64.tar.gz",
+        &beta_commit[..7]
+    ));
+    let orig_linux = std::fs::read(&beta_linux).unwrap();
+    std::fs::write(&beta_linux, b"corrupted").unwrap();
+    let (ok, said) = run_check_github(&dir, &["--verify-hashes"]);
+    assert!(!ok && said.contains("public download size & SHA-256 verified"), "{said}");
+    std::fs::write(&beta_linux, orig_linux).unwrap();
+
+    // 7. Missing update.json on a post-updater stable release (v0_0_2) fails even without flag.
+    let latest_manifest = dir.join("files/releases/latest/download/update.json");
+    std::fs::remove_file(&latest_manifest).unwrap();
+    let (ok, said) = run_check_github(&dir, &[]);
+    assert!(!ok && said.contains("HTTP 404"), "{said}");
+
+    // 8. Pre-updater v0_0_1 without update.json passes with a note by default (still verifying
+    // SHA256SUMS.txt + 4 downloads), and fails when --require-stable-manifest is given.
+    let pre_assets =
+        write_fixture_release(&dir, "stable", "v0_0_1", "0.0.1", COMMIT, BUILT, false);
+    let pre_json = fixture_release_json("v0_0_1", false, &pre_assets);
+    write_api(
+        serde_json::json!([beta_json, pre_json]),
+        pre_json,
+        serde_json::json!([
+            { "name": "v0_0_1", "commit": { "sha": COMMIT } },
+            { "name": "beta", "commit": { "sha": beta_commit } },
+        ]),
+    );
+    let (ok, said) = run_check_github(&dir, &["--verify-hashes"]);
+    assert!(ok && said.contains("pre-updater release"), "{said}");
+    let (ok, said) = run_check_github(&dir, &["--require-stable-manifest"]);
+    assert!(!ok && said.contains("HTTP 404"), "{said}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `tools/release/sandbox-update-test.py`'s archive unpacker strips a single top-level directory,
+/// unpacks valid archives cleanly, and refuses path traversal (`..`) and symlinks.
+#[test]
+fn sandbox_update_test_unpack_refuses_path_traversal_and_symlinks() {
+    let dir = scratch("sandbox-unpack");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/release/sandbox-update-test.py");
+    let probe = r#"
+import importlib.util, io, pathlib, sys, tarfile, zipfile
+spec = importlib.util.spec_from_file_location("sandbox", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+root = pathlib.Path(sys.argv[2])
+
+# Valid .tar.gz with single top-level folder
+good_tar = root / "good.tar.gz"
+with tarfile.open(good_tar, "w:gz") as t:
+    data = b"hello\n"
+    info = tarfile.TarInfo("pkg/LICENSE")
+    info.size = len(data)
+    t.addfile(info, io.BytesIO(data))
+out = root / "out-good"
+assert mod.safe_unpack(good_tar, out) == 1
+assert (out / "LICENSE").read_bytes() == b"hello\n"
+
+# Traversal in .tar.gz refused
+bad_tar = root / "bad.tar.gz"
+with tarfile.open(bad_tar, "w:gz") as t:
+    info = tarfile.TarInfo("../escape.txt")
+    info.size = 1
+    t.addfile(info, io.BytesIO(b"x"))
+try:
+    mod.safe_unpack(bad_tar, root / "out-bad-tar")
+    raise AssertionError("traversal tar must fail")
+except ValueError:
+    pass
+
+# Symlink in .tar.gz refused
+link_tar = root / "link.tar.gz"
+with tarfile.open(link_tar, "w:gz") as t:
+    info = tarfile.TarInfo("pkg/sym")
+    info.type = tarfile.SYMTYPE
+    info.linkname = "/etc/passwd"
+    t.addfile(info)
+try:
+    mod.safe_unpack(link_tar, root / "out-link-tar")
+    raise AssertionError("symlink tar must fail")
+except ValueError:
+    pass
+
+# Traversal in .zip refused
+bad_zip = root / "bad.zip"
+with zipfile.ZipFile(bad_zip, "w") as z:
+    z.writestr("../escape.txt", b"x")
+try:
+    mod.safe_unpack(bad_zip, root / "out-bad-zip")
+    raise AssertionError("traversal zip must fail")
+except ValueError:
+    pass
+
+# Identity matching helper
+manifest = {"version": "0.0.1", "channel": "beta", "commit": "89e71ed2851dfb9da0be6328c567df5e23f4a34d", "built": "2026-11-18T11:42:11Z"}
+assert mod.identity_matches_manifest({"version": "0.0.1", "channel": "beta", "commit": "89e71ed2851d", "built": "2026-11-18T11:42:11Z"}, manifest)
+assert not mod.identity_matches_manifest({"version": "0.0.1", "channel": "stable", "commit": "89e71ed2851d", "built": "2026-11-18T11:42:11Z"}, manifest)
+assert not mod.identity_matches_manifest({"version": "0.0.1", "channel": "beta", "commit": "000000000000", "built": "2026-11-18T11:42:11Z"}, manifest)
+print("ok")
+"#;
+    let output = Command::new("python3")
+        .args(["-c", probe])
+        .arg(&script)
+        .arg(&dir)
+        .output()
+        .expect("python3");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
