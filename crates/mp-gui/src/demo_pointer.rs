@@ -76,6 +76,10 @@ pub struct DemoPointer {
     last: Option<String>,
     /// The demo is over: the pointer goes once its last gesture and ring are done.
     ended: bool,
+    /// User paused the demo via the top-right `[DEMO Running..]` / `[DEMO Paused.]` toggle.
+    paused: bool,
+    /// When the current pause began, so resuming shifts in-flight gesture and script clocks.
+    paused_at: Option<Instant>,
 }
 
 impl DemoPointer {
@@ -94,6 +98,58 @@ impl DemoPointer {
     /// The demo over: the pointer is drawn no more once its last gesture and its ring are done.
     pub fn end(&mut self) {
         self.ended = true;
+        self.paused = false;
+        self.paused_at = None;
+    }
+
+    /// Whether the demo has finished.
+    #[must_use]
+    pub const fn is_ended(&self) -> bool {
+        self.ended
+    }
+
+    /// Whether any demo pointer move or click has started.
+    #[must_use]
+    pub const fn has_started(&self) -> bool {
+        self.at.is_some() || self.clicks > 0
+    }
+
+    /// Whether the user has paused the demo.
+    #[must_use]
+    pub const fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Pauses or resumes the demo at `now`. When resuming, shifts any in-flight gesture and ring
+    /// timestamps forward by the pause duration and returns that duration so `demo_script::Player`
+    /// can shift its own step timers by the same amount.
+    pub fn set_paused(&mut self, paused: bool, now: Instant) -> Option<Duration> {
+        if paused == self.paused {
+            return None;
+        }
+        if paused {
+            self.paused = true;
+            self.paused_at = Some(now);
+            None
+        } else {
+            self.paused = false;
+            let delta = self
+                .paused_at
+                .take()
+                .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
+            if let Some(gesture) = &mut self.gesture {
+                gesture.started += delta;
+            }
+            if let Some((_, at)) = &mut self.clicked {
+                *at += delta;
+            }
+            Some(delta)
+        }
+    }
+
+    /// Toggles pause state at `now`, returning the elapsed pause duration when resuming.
+    pub fn toggle_pause(&mut self, now: Instant) -> Option<Duration> {
+        self.set_paused(!self.paused, now)
     }
 
     /// Whether the pointer is drawn at `now`.
@@ -153,10 +209,14 @@ impl DemoPointer {
         self.typing.push_back(Typed::Key(name));
     }
 
-    /// Whether a move or typing is still to come.
+    /// Whether a move or typing is still to come, or the user paused the demo.
+    ///
+    /// Returning `true` while paused also pauses the `Welcome-Demo-Sitl` WASM plugin in place
+    /// (its loop checks `host::demo_busy()` before advancing ticks or steps) without losing state
+    /// or timing out any wait.
     #[must_use]
     pub fn busy(&self) -> bool {
-        self.gesture.is_some() || !self.typing.is_empty()
+        self.paused || self.gesture.is_some() || !self.typing.is_empty()
     }
 
     /// The clicks asked for so far, and the last one's target, for the facts.
@@ -165,19 +225,24 @@ impl DemoPointer {
         (self.clicks, self.last.as_deref())
     }
 
-    /// Whether anything is drawn or under way, so the window keeps painting.
+    /// Whether anything is animating right now, so the window keeps painting.
     #[must_use]
     pub fn active(&self, now: Instant) -> bool {
-        self.busy()
-            || self
-                .clicked
-                .is_some_and(|(_, at)| now.saturating_duration_since(at) < RING)
+        !self.paused
+            && (self.gesture.is_some()
+                || !self.typing.is_empty()
+                || self
+                    .clicked
+                    .is_some_and(|(_, at)| now.saturating_duration_since(at) < RING))
     }
 
     /// Once a frame: the pointer moved along its gesture (eased in and out, as a hand moves), the
     /// click dispatched when it arrives, then any typing. Events go through the window after this
     /// update of the planner, whose own handlers they reach.
     pub fn tick(&mut self, now: Instant, window: &mut Window, cx: &mut Context<MissionPlanner>) {
+        if self.paused {
+            return;
+        }
         if let Some(gesture) = self.gesture {
             let elapsed = now.saturating_duration_since(gesture.started);
             let done = gesture.took.is_zero() || elapsed >= gesture.took;
@@ -467,5 +532,32 @@ mod tests {
                 .cursor(start + RING + Duration::from_millis(1))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn pausing_holds_busy_and_shifts_gesture_clock_on_resume() {
+        let t0 = Instant::now();
+        let mut pointer = DemoPointer::default();
+        pointer.click_at((100.0, 200.0), "tab-plan", 1000, t0);
+        assert!(!pointer.is_paused());
+        assert!(pointer.busy());
+        assert!(pointer.active(t0));
+
+        // Pause 200 ms into a 1000 ms move.
+        let t_pause = t0 + Duration::from_millis(200);
+        assert_eq!(pointer.toggle_pause(t_pause), None);
+        assert!(pointer.is_paused());
+        // Still reports busy (so Welcome-Demo-Sitl waits), but does not animate while paused.
+        assert!(pointer.busy());
+        assert!(!pointer.active(t_pause));
+        assert!(pointer.shown(t_pause));
+
+        // Resume 5 seconds later: gesture start shifts forward by 5 s so it resumes smoothly.
+        let t_resume = t_pause + Duration::from_secs(5);
+        assert_eq!(pointer.toggle_pause(t_resume), Some(Duration::from_secs(5)));
+        assert!(!pointer.is_paused());
+        assert!(pointer.active(t_resume));
+        let gesture = pointer.gesture.expect("gesture kept across pause");
+        assert_eq!(gesture.started, t0 + Duration::from_secs(5));
     }
 }

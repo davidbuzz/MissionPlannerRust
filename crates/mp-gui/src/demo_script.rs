@@ -311,6 +311,17 @@ impl Player {
         self.ended.is_none()
     }
 
+    /// Shifts in-flight wait and dwell timers forward after a user pause so no step times out
+    /// while the demo was paused.
+    pub fn shift_clock(&mut self, paused_for: Duration) {
+        if let Some(since) = &mut self.since {
+            *since += paused_for;
+        }
+        if let Some(until) = &mut self.resting {
+            *until += paused_for;
+        }
+    }
+
     /// Where the demo is, for the facts: the line under way, `done`, or `stopped: <why>`.
     #[must_use]
     pub fn progress(&self) -> String {
@@ -794,5 +805,27 @@ mod tests {
                 &Until::Auto
             ]
         );
+    }
+
+    #[test]
+    fn pausing_does_not_spend_a_steps_wait_timeout() {
+        let mut player = Player::new(parse("wait tab-plan 2\n").expect("valid"));
+        let mut fake = Fake::default();
+        let t0 = Instant::now();
+        player.tick(t0, &mut fake);
+        assert!(player.running());
+        // Simulate a 10-second user pause (much longer than the 2 s wait limit) and resume.
+        player.shift_clock(Duration::from_secs(10));
+        player.tick(t0 + Duration::from_secs(11), &mut fake);
+        assert!(
+            player.running(),
+            "step must not time out across a pause: {}",
+            player.progress()
+        );
+        // Once the control appears after resume, the step completes normally.
+        fake.on_screen.push("tab-plan");
+        player.tick(t0 + Duration::from_secs(11), &mut fake);
+        player.tick(t0 + Duration::from_secs(11), &mut fake);
+        assert_eq!(player.progress(), "done");
     }
 }

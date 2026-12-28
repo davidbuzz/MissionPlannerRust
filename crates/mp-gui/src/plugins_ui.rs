@@ -462,6 +462,39 @@ impl Plugins {
         plugins
     }
 
+    /// Whether the built-in `Welcome-Demo-Sitl` web/desktop plugin is currently loading or running.
+    fn welcome_demo_running(&self) -> bool {
+        self.host.plugins().iter().any(|plugin| {
+            plugin.file.eq_ignore_ascii_case(DEMO_FILE)
+                && matches!(plugin.state, PluginState::Loading | PluginState::Running)
+        })
+    }
+
+    /// Whether a demo (either `planner --demo`'s script or the `Welcome-Demo-Sitl` plugin) is
+    /// currently in progress and has not ended.
+    #[must_use]
+    pub fn demo_active(&self) -> bool {
+        let script_running = self
+            .script
+            .as_ref()
+            .is_some_and(crate::demo_script::Player::running);
+        let plugin_running =
+            !self.demo.is_ended() && (self.welcome_demo_running() || self.demo.has_started());
+        script_running || plugin_running
+    }
+
+    /// The demo toggle's state, for the `demo.state` fact: `running`, `paused`, or `none`.
+    #[must_use]
+    pub fn demo_state_fact(&self) -> &'static str {
+        if !self.demo_active() {
+            "none"
+        } else if self.demo.is_paused() {
+            "paused"
+        } else {
+            "running"
+        }
+    }
+
     /// The built-in Tailscale node to its tick in the Tailscale panel
     /// (`plugin_manager::TAILSCALE_NODE`; the owner's, 2026-10-14) and to the Tailscale row
     /// ([`node_wanted`]): started when both are on and it is not, and the links told to dial the
@@ -997,6 +1030,17 @@ impl MissionPlanner {
         }
     }
 
+    /// Toggles the top-right `[DEMO Running..]` / `[DEMO Paused.]` control for both the script
+    /// demo (`planner --demo`) and the web/desktop `Welcome-Demo-Sitl` plugin.
+    pub(crate) fn toggle_demo_pause(&mut self) {
+        let now = web_time::Instant::now();
+        if let Some(paused_for) = self.plugins.demo.toggle_pause(now)
+            && let Some(player) = self.plugins.script.as_mut()
+        {
+            player.shift_clock(paused_for);
+        }
+    }
+
     /// Once a frame, after the plugins: the demo list's step under way (demo_script.rs), then the
     /// demo pointer's move, click or typing for this frame - a plugin's or the list's - and frames
     /// while either goes on. Apart from [`Self::plugins_tick`], which stops early with no plugin
@@ -1008,7 +1052,9 @@ impl MissionPlanner {
         cx: &mut Context<Self>,
     ) {
         let now = web_time::Instant::now();
-        if let Some(mut player) = self.plugins.script.take() {
+        let was_active = self.plugins.demo_active();
+        let paused = self.plugins.demo.is_paused();
+        if !paused && let Some(mut player) = self.plugins.script.take() {
             if player.running() {
                 // The list names its controls as the probe measures them.
                 crate::probe::enable();
@@ -1026,16 +1072,19 @@ impl MissionPlanner {
             self.plugins.script = Some(player);
         }
         self.plugins.demo.tick(now, window, cx);
-        let playing = self
-            .plugins
-            .script
-            .as_ref()
-            .is_some_and(crate::demo_script::Player::running);
-        if playing || self.plugins.demo.active(now) {
+        let playing = !paused
+            && self
+                .plugins
+                .script
+                .as_ref()
+                .is_some_and(crate::demo_script::Player::running);
+        let just_ended = was_active && !self.plugins.demo_active();
+        if playing || self.plugins.demo.active(now) || just_ended {
             window.request_animation_frame();
         }
         if facts::enabled() {
             let (clicks, last) = self.plugins.demo.clicks();
+            facts::record("demo.state", self.plugins.demo_state_fact());
             facts::record("demo.clicks", clicks);
             facts::record("demo.last", last.unwrap_or("none"));
             facts::record(

@@ -1,0 +1,37 @@
+# The top-right `[DEMO Running..]` / `[DEMO Paused.]` clickable toggle (Buzz, 2026-12-28).
+#
+# The claim: while a demo runs, a clickable toggle appears in the top-right header (`demo-toggle`)
+# reporting `demo.state running`. Clicking it pauses the demo (`demo.state paused`) without losing
+# progress or timing out its step; clicking it again resumes (`demo.state running`) so the demo
+# runs to completion (`demo.script done`), after which the toggle disappears (`demo.state none`).
+#
+# No link needed. Run as:
+#   tools/gui-test.sh tests/gui/demo-pause.gui -- --demo
+
+screen fly
+window 1600x1200
+budget 16
+env XDG_DATA_HOME $WORK
+env MP_CONFIG_XML $WORK/config.xml
+env MP_DEMO_FILE tests/gui/demo-list.steps
+
+expect demo.state running
+expect demo.script ~ line
+expect demo-toggle right-of main-connect
+within 10
+expect demo.pointer shown
+
+# Click `[DEMO Running..]` in the top-right header to pause.
+click demo-toggle
+expect demo.state paused
+expect demo.script ~ line
+
+# Click `[DEMO Paused.]` again to resume and let the list play to its end.
+click demo-toggle
+expect demo.state running
+within 15
+expect demo.script done
+expect demo.state none
+expect demo.skipped none
+expect screen fly
+expect demo.clicks 5

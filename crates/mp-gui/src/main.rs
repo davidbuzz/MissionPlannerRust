@@ -4776,6 +4776,52 @@ impl Render for MissionPlanner {
                             // The connection control's Link Stats, over whatever screen shows.
                             .children(link_stats::window(self, cx)),
                     )
+                    // Clickable demo pause/resume toggle pinned to the top-right of the header
+                    // while either the web Welcome-Demo-Sitl plugin or `planner --demo` runs
+                    // (the owner's request, 2026-12-28). Kept separate from the status group so a
+                    // long status line wraps to the second row without pushing this off the top-right.
+                    .children(self.plugins.demo_active().then(|| {
+                        let paused = self.plugins.demo.is_paused();
+                        let colour = if paused { theme::WARN } else { theme::OK };
+                        let label = if paused {
+                            "[DEMO Paused.]"
+                        } else {
+                            "[DEMO Running..]"
+                        };
+                        div()
+                            .flex_1()
+                            .flex()
+                            .justify_end()
+                            .min_w(px(165.0))
+                            .pb_2()
+                            .child(
+                                probe::measured("demo-toggle", div())
+                                    .id("demo-toggle")
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .border_2()
+                                    .border_color(rgb(colour))
+                                    .bg(rgb(theme::BG))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::BORDER)))
+                                    .child(div().size_2().rounded_full().bg(rgb(colour)))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(colour))
+                                            .child(label),
+                                    )
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.toggle_demo_pause();
+                                        cx.notify();
+                                    })),
+                            )
+                    }))
                     .child(
                         div()
                             .flex()
