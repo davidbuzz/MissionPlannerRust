@@ -241,10 +241,16 @@ impl Processes {
     /// It could not be started.
     pub fn start(&self, spawn: &Spawn) -> Result<(), String> {
         let child = start_process(spawn).map_err(|err| err.to_string())?;
+        self.keep(child);
+        Ok(())
+    }
+
+    /// Keeps a child process that was already started, to be killed by [`Self::kill_all`] or drop.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    pub fn keep(&self, child: Child) {
         if let Ok(mut children) = self.children.os_lock() {
             children.push(child);
         }
-        Ok(())
     }
 
     /// Kills every one; one already gone is ignored, as `catch { }` ignores it.
@@ -588,13 +594,65 @@ pub fn local_wasm_arguments(line: &str) -> Vec<String> {
     out
 }
 
-/// A command-line word, quoted when it holds a space, for [`model::split_arguments`] and Windows.
+/// Loading banner text shown while the local WebAssembly SITL bridge starts up.
+pub const STARTING_WASM: &str = "Starting WebAssembly SITL...";
+
+/// How long [`LocalWasm::spawn`] waits for `bridge.mjs` to open its TCP port before failing.
 #[cfg_attr(target_family = "wasm", allow(dead_code))]
-fn quote(word: &str) -> String {
-    if word.contains(' ') {
-        format!("\"{word}\"")
-    } else {
-        word.to_owned()
+const LOCAL_WASM_READY_WAIT: Duration = Duration::from_secs(15);
+
+/// Builds the Node command for [`LocalWasm::spawn`].
+///
+/// Unlike native SITL (`start_process`), this intentionally preserves the user's `HOME` and `PATH`
+/// rather than overriding them with the per-vehicle `sim_dir` and Windows `;`-joined paths:
+/// Node version managers (`vp` / `vite-plus`, `nvm`, `volta`, `fnm`, `mise`) resolve their
+/// installed runtime under `HOME`, and overriding `HOME` to `sim_dir` forces them to re-download
+/// Node into every vehicle folder on first start. `bridge.mjs` only uses `current_dir` (`sim_dir`)
+/// for `eeprom.bin`.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+fn build_wasm_command(
+    node: &Path,
+    bridge: &Path,
+    module: &Path,
+    port: u16,
+    arguments: &str,
+    working_directory: &Path,
+) -> Command {
+    let mut command = Command::new(node);
+    command
+        .arg(bridge)
+        .arg(module)
+        .arg(port.to_string())
+        .args(local_wasm_arguments(arguments))
+        .current_dir(working_directory);
+    command
+}
+
+/// Polls until `bridge.mjs` is accepting connections on `127.0.0.1:<port>` or the child exits
+/// early. `bridge.mjs` destroys any prior socket when a new client connects, so a short readiness
+/// connect-and-drop leaves the simulator undisturbed and prevents `Connection refused` races.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+fn wait_for_wasm_ready(child: &mut Child, port: u16, timeout: Duration) -> Result<(), String> {
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let deadline = web_time::Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().map_err(|err| err.to_string())? {
+            return Err(format!(
+                "WebAssembly SITL exited before opening tcp:127.0.0.1:{port} ({status})"
+            ));
+        }
+        if std::net::TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok() {
+            return Ok(());
+        }
+        if web_time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "WebAssembly SITL did not open tcp:127.0.0.1:{port} within {} s",
+                timeout.as_secs()
+            ));
+        }
+        wasm_thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -630,7 +688,7 @@ impl Launcher for LocalWasm {
         _release: Option<ReleaseType>,
         _dir: &Path,
         _fetch: &dyn Fetch,
-        _say: &dyn Fn(&str),
+        say: &dyn Fn(&str),
     ) -> Image {
         let Some(module) = local_wasm_module(file) else {
             return Image::NotAvailable(format!(
@@ -651,11 +709,13 @@ impl Launcher for LocalWasm {
                     .to_owned(),
             );
         }
+        say(STARTING_WASM);
         Image::Found(dir.join(module))
     }
 
     /// Node running the bridge over the module `spawn.program` names, with the command line
-    /// translated by [`local_wasm_arguments`].
+    /// translated by [`local_wasm_arguments`], inheriting the user's `HOME` and `PATH` and waiting
+    /// until the bridge's TCP port is listening.
     fn spawn(&self, spawn: &Spawn) -> Result<(), String> {
         let node = find_node().ok_or("Node.js was not found")?;
         let bridge = spawn
@@ -663,21 +723,19 @@ impl Launcher for LocalWasm {
             .parent()
             .map(|dir| dir.join(BRIDGE))
             .ok_or("the module has no folder")?;
-        let mut words = vec![
-            quote(&bridge.display().to_string()),
-            quote(&spawn.program.display().to_string()),
-            self.port.to_string(),
-        ];
-        words.extend(
-            local_wasm_arguments(&spawn.arguments)
-                .iter()
-                .map(|word| quote(word)),
-        );
-        self.processes.start(&Spawn {
-            program: node,
-            arguments: words.join(" "),
-            ..spawn.clone()
-        })
+        let mut child = build_wasm_command(
+            &node,
+            &bridge,
+            &spawn.program,
+            self.port,
+            &spawn.arguments,
+            &spawn.working_directory,
+        )
+        .spawn()
+        .map_err(|err| err.to_string())?;
+        wait_for_wasm_ready(&mut child, self.port, LOCAL_WASM_READY_WAIT)?;
+        self.processes.keep(child);
+        Ok(())
     }
 
     fn kill_all(&self) {
@@ -705,7 +763,7 @@ impl Launcher for PageWasm {
         _release: Option<ReleaseType>,
         _dir: &Path,
         _fetch: &dyn Fetch,
-        _say: &dyn Fn(&str),
+        say: &dyn Fn(&str),
     ) -> Image {
         local_wasm_module(file).map_or_else(
             || {
@@ -713,7 +771,10 @@ impl Launcher for PageWasm {
                     "try local wasm: there is no WebAssembly build of {file}"
                 ))
             },
-            |module| Image::Found(PathBuf::from(module)),
+            |module| {
+                say(STARTING_WASM);
+                Image::Found(PathBuf::from(module))
+            },
         )
     }
 
@@ -969,7 +1030,110 @@ pub mod tests {
         assert_eq!(local_wasm_module("ArduRover.elf"), Some("ardurover.js"));
         assert_eq!(local_wasm_module("ArduHeli.elf"), Some("arducopter-heli.js"));
         assert_eq!(local_wasm_module("ArduSub.elf"), None);
-        assert_eq!(quote("/a b/c.js"), "\"/a b/c.js\"");
+    }
+
+    /// `LocalWasm` shows startup feedback via `say()`, preserves the user's `HOME` and `PATH`
+    /// (preventing Node shims like `vp`/`nvm` from re-downloading a runtime into `sim_dir`), and
+    /// waits until the bridge TCP port is actually open before returning from `spawn()`.
+    #[test]
+    fn local_wasm_preserves_user_home_and_says_starting() {
+        let sim_dir = scratch("local-wasm-env");
+        let cmd = build_wasm_command(
+            Path::new("/usr/bin/node"),
+            Path::new("/a b/bridge.mjs"),
+            Path::new("/a b/arducopter.js"),
+            5760,
+            "-M+ -O-35,149,584,0 -s1 --serial0 tcp:0 --defaults /x/copter.parm",
+            &sim_dir,
+        );
+        assert_eq!(cmd.get_current_dir(), Some(sim_dir.as_path()));
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(
+            envs.is_empty(),
+            "LocalWasm must inherit HOME/PATH rather than overriding them: {envs:?}"
+        );
+
+        let Some(node) = find_node() else {
+            return;
+        };
+        let Some(_wasm_dir) = local_wasm_dir() else {
+            return;
+        };
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .map(|address| address.port())
+            .expect("a free port");
+        let wasm = LocalWasm {
+            processes: Processes::default(),
+            port,
+        };
+        let said = Mutex::new(Vec::new());
+        let outcome = start(
+            &wasm,
+            &StubWeb::default(),
+            &Request {
+                vehicle: Vehicle::Multirotor,
+                release: None,
+                model_text: String::new(),
+                home: "-35.363262,149.165237,584,353".to_owned(),
+                speedup: 1,
+                cmdline: String::new(),
+                wipe: false,
+                dir: sim_dir.clone(),
+                path: std::env::var("PATH").unwrap_or_default(),
+            },
+            &|text| said.os_lock().expect("lock").push(text.to_owned()),
+            &|_| {},
+        );
+        assert!(matches!(outcome, Outcome::Connect { .. }), "{outcome:?}");
+        assert!(
+            said.os_lock()
+                .expect("lock")
+                .iter()
+                .any(|s| s == STARTING_WASM),
+            "expected startup banner text from LocalWasm::image"
+        );
+        // Port must already be open the moment `start()` returns (even with zero `wait`).
+        assert!(
+            std::net::TcpStream::connect(("127.0.0.1", port)).is_ok(),
+            "bridge should already be listening on tcp:127.0.0.1:{port} when spawn returns"
+        );
+        let model_dir = sim_dir.join("+");
+        assert!(
+            !model_dir.join(".local").exists() && !model_dir.join(".cache").exists(),
+            "Node ({}) must not write .local/.cache into sim_dir {}",
+            node.display(),
+            model_dir.display()
+        );
+        wasm.kill_all();
+    }
+
+    /// A WebAssembly bridge process that exits early is reported immediately rather than timing out.
+    #[test]
+    fn local_wasm_wait_reports_early_exit() {
+        let Some(node) = find_node() else {
+            return;
+        };
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .map(|address| address.port())
+            .expect("a free port");
+        let mut child = Command::new(node)
+            .args(["-e", "process.exit(7)"])
+            .spawn()
+            .expect("node spawns");
+        let started = web_time::Instant::now();
+        let err = wait_for_wasm_ready(&mut child, port, Duration::from_secs(5))
+            .expect_err("exited child must fail readiness wait");
+        assert!(
+            err.contains("exited before opening"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "early exit should fail fast, took {:?}",
+            started.elapsed()
+        );
     }
 
     /// Where the builds are looked for: the variable, beside the executable (the archives), the
