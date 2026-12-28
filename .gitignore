@@ -20,3 +20,7 @@ __pycache__/
 
 # The wire-agreement harness's copy of the product's lock file (tools/wire-agreement/run.sh).
 /tools/wire-agreement/harness/Cargo.lock
+/mav.parm
+/mav.tlog
+/mav.tlog.raw
+/mav_1_68.parm
