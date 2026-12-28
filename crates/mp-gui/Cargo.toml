@@ -66,8 +66,11 @@ mp-chart.workspace = true
 mp-log.workspace = true
 # The DataFlash Logs page's Create KML + gpx: mp_kml::dflog.
 mp-kml.workspace = true
-# The planner's Text entry: glyph outlines, as GraphicsPath.AddString has them.
-ttf-parser.workspace = true
+# The planner's Text entry: glyph outlines, as GraphicsPath.AddString has them (glyph_text.rs).
+# Google Fonts' skrifa, and read-fonts through it (`skrifa::raw`), where ttf-parser read them until
+# it went unmaintained (RUSTSEC-2026-0192). The version and features cosmic-text already compiles
+# for gpui on Linux and in a web page, so the lock holds them already.
+skrifa = { version = "0.40.0", default-features = false, features = ["std"] }
 # The DataFlash Logs page's Geo Reference Images: GeoRef/georefimage.cs's handlers over
 # GeoRefImageBase, which the form in georef_ui.rs calls.
 mp-georef.workspace = true

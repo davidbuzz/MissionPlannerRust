@@ -122,9 +122,9 @@ mod tests {
 
     #[test]
     fn the_page_has_a_glyph_for_every_character_the_planner_draws() {
-        let faces: Vec<ttf_parser::Face<'_>> = FONTS
+        let faces: Vec<crate::glyph_text::Face<'_>> = FONTS
             .iter()
-            .map(|font| ttf_parser::Face::parse(font, 0).expect("a font"))
+            .map(|font| crate::glyph_text::Face::parse(font).expect("a font"))
             .collect();
         let drawn = drawn_characters();
         assert!(
@@ -151,8 +151,8 @@ mod tests {
 
     #[test]
     fn the_symbols_are_dejavus_and_plex_has_not_got_them() {
-        let plex = ttf_parser::Face::parse(FONTS[0], 0).expect("Plex");
-        let symbols = ttf_parser::Face::parse(FONTS[2], 0).expect("the symbols");
+        let plex = crate::glyph_text::Face::parse(FONTS[0]).expect("Plex");
+        let symbols = crate::glyph_text::Face::parse(FONTS[2]).expect("the symbols");
         for character in ['\u{25b2}', '\u{25bc}', '\u{2610}', '\u{2611}', '\u{2715}'] {
             assert!(plex.glyph_index(character).is_none(), "{character}");
             assert!(symbols.glyph_index(character).is_some(), "{character}");
