@@ -38,7 +38,7 @@ https://github.com/davidbuzz/MissionPlannerRust since 2026-10-03, where the thre
 | MAVLink v1/v2 codec | zero-copy parse, allocation-free encode (unproven: it writes into the caller's buffer, and no test counts its allocations), v2 signing |
 | Generated dialect | 353 messages, 232 enums, generated from the upstream XML at the pinned commit |
 | Transports | serial, TCP, UDP, a UDP client, websocket and NTRIP (the last three held to the C# classes run under mono), file replay, in-memory test doubles; port enumeration by `CommsSerialPort.GetPortNames`'s rules, held to per-OS fixtures; faults and a real pty unplug rehearsed in tests |
-| Link engine | I/O thread, multi-vehicle routing (50 systems in one test), stream requests; parameter sets, reads, commands and `COMMAND_INT`s, set-current, single mission items, the home-position ask and mission transfer with Mission Planner's own retry counts and waits, proved by counting sends under dropped, delayed and duplicated frames; every set and command the screens and `headless-planner` send goes through them |
+| Link engine | I/O thread, multi-vehicle routing (50 systems in one test), stream requests; parameter sets, reads, commands and `COMMAND_INT`s, set-current, single mission items, the home-position ask and mission transfer with Mission Planner's own retry counts and waits, proved by counting sends under dropped, delayed and duplicated frames; every set and command the screens send goes through them |
 | Vehicle state | lock-free snapshot bus, packet-loss tracking; all 550 of `CurrentState`'s members accounted for (471 held with the C#'s rules, 48 derived, 30 plumbing, 1 dropped), the last 55 matched per packet to the C#'s own `UpdateCurrentSettings` under mono |
 | Parameters | fetched as Mission Planner fetches them: `@PARAM/param.pck?withdefaults=1` over MAVFTP first, the `PARAM_REQUEST_LIST` stream with gap recovery when that will not do; started on its own once a vehicle is heard and nothing is held; typed values, 1,408 from SITL |
 | `.param` files | save, load and compare against a vehicle, honouring the C# skip-list |
@@ -49,7 +49,7 @@ https://github.com/davidbuzz/MissionPlannerRust since 2026-10-03, where the thre
 | Flight recording | every connection recorded to a `.tlog`, both directions, into the `logs` directory of this application's own data directory |
 | Data directory | a directory of its own, `~/.local/share/MissionPlannerRust` on Linux (`$XDG_DATA_HOME/MissionPlannerRust`, never `~/MissionPlannerRust`) and `Documents\MissionPlannerRust` on Windows, so neither application writes over the other's files; the C#'s is found by `Settings.cs`'s rules, mono quirks included; the first start with that directory missing or empty imports the C#'s `config.xml`, `poi.txt`, `cameras.xml` and its other user files once, leaving them as they were; `config.xml` is read for the last link, map type, log directory, planner home and quick views, and written whole on the C#'s events (start-up, the screen buttons, Connect, the close box), byte for byte what the C# writes for the same keys |
 | Health | EKF variances and vibration with ArduPilot's own thresholds, clipping counts |
-| Calibration | accelerometer, compass, radio and motor test as Mission Planner's own pages, `ConfigHWCompass2`, `ConfigRadioInput` and `ConfigMotorTest` ported whole, in its SETUP list, with Compass/Motor Calib; `MagCalib.cs`'s offboard sphere and ellipsoid fit over a log (`headless-planner magcal`), held to class D rather than 1e-6 because alglib's path cannot be bit-matched |
+| Calibration | accelerometer, compass, radio and motor test as Mission Planner's own pages, `ConfigHWCompass2`, `ConfigRadioInput` and `ConfigMotorTest` ported whole, in its SETUP list, with Compass/Motor Calib; `MagCalib.cs`'s offboard sphere and ellipsoid fit over a log, held to class D rather than 1e-6 because alglib's path cannot be bit-matched |
 | Joystick | axes to `RC_CHANNELS_OVERRIDE` from a thread that blocks on the device and sends on change — 0.152 ms p99 stick-to-link on a fake device — with a release-on-disconnect failsafe, and the Joystick Setup page whole (Linux; the Windows device reader is owed, so Windows lists no joystick) |
 | Firmware | `.apj` parsing, the px4 bootloader protocol, `BoardDetect.cs`'s board detection and `APFirmware.cs`'s catalogue with the Install Firmware page, proven against a mock, a pty and a manifest excerpt; `UploadPX4`'s reboot into the bootloader, port scan and upload wired to real ports and proven against the mock on a bench of pretend ports, and against the bench CubeOrange: ArduCopter 4.7.1 stable flashed from the Install Firmware page on 2026-09-25 from Linux and on 2026-09-27 from the Windows VM, "Upload Done" (PLAN §13.6 row 79); Install Firmware Legacy's flows reach a px4-family board the same way. Port failures during a flash go on the status line, never in a box (the owner's ruling). The reboot into the bootloader sends the C#'s four frames (3, 3, 1, 1) after two heartbeat waits, and a plain reboot on a serial port looks at the port half a second on and reopens it, "Connect Failed" on the status line when it will not (row 87) |
 | Plugins | `crates/mp-plugin-host`: the C#'s `Plugin` lifecycle and `PluginHost` surface as a WIT world on wasmtime's component model; the ten plugins Mission Planner ships carried in the planner and loaded at start, with any `*.wasm` in `plugins/` beside the executable (a file there replaces a built-in of its name), each on its thread at its `loopratehz`, fuel-limited (a panic or a spin is a status line and an unload); the four shipped plugins and seven examples ported as `mp-plugins` and driven through the host in tests; packet subscription, sockets and the main window's members are not reachable, listed at the site (PLAN.md §13.6 rows 95-96) |
@@ -59,7 +59,6 @@ https://github.com/davidbuzz/MissionPlannerRust since 2026-10-03, where the thre
 | Geodesy | typed units, Web Mercator, slippy-map tile arithmetic; pixel, inverse, distance, bearing, `newpos` and UTM match the C# under mono bit for bit over 676 points |
 | HUD | all 24 elements `HUD.cs` paints, from a pure scene builder with a coverage table, held to 18 golden frames drawn by a software rasteriser: horizon and ladder, heading tape with target and course marks, cross-track and turn rate, speed and altitude scrollers, VSI, mode and waypoint, link, battery, GPS, ARMED/DISARMED/SAFE/FAILSAFE, the message line, Vibe and EKF with the C#'s thresholds, Ready/Not Ready to Arm, custom items, flight-path vector and AOA scale; a camera's frame under it, started from the Planner page's Video Device (V4L2 on Linux, Media Foundation on Windows), the HUD menu's GStreamer, HereLink and MJPEG streams, and Record HUD to AVI |
 | Maps | GPU tile rendering; Mission Planner's default `GoogleSatelliteMap` and six of its providers with its URL schemes and version checks, proved against its own `GMap.NET.Core.dll`; overlays; the on-disk cache is Mission Planner's own, so a cache filled by either application is read by both, and it is served by a thread that never waits on the network, with GMap.NET's five fetch threads behind it, so a cached view is on screen at start-up whatever the network is doing |
-| CLI | `headless-planner watch \| record \| fly \| params \| param set\|save\|load\|diff \| mission \| survey \| log [bintolog\|dflogtokml\|matlab\|loganalysis\|fft] \| logs \| ftp \| fields \| kml \| firmware info\|detect\|list \| terrain \| georef \| magcal \| command \| ports` (`command` is bench scaffolding: one `COMMAND_LONG` and its ack) |
 | GUI | fly, plan, setup, config, simulation (`SITL.cs`), params and log screens on gpui, and EXPERIMENTAL (`temp.cs`, Ctrl+F's form), PLUGINS (Ctrl+P's plugin manager) and HELP; a status row, the header's last line on every screen, where what an action said shows and an error is in the alert colour (`docs/click-everything.md`); a file box lists its folder to browse, filtered as the C#'s dialog's `Filter` (`file_list.rs`); the flight screen's lower-left is Mission Planner's fourteen-page tab control and SETUP/CONFIG are its backstage lists, every entry in the C#'s order under the C#'s conditions; `MainV2`'s port box, baud box and CONNECT/DISCONNECT at the top right, with each network kind's questions and the still-moving check (AUTO's port scan not ported) |
 | DroneCAN, Sik Radio, warnings | the DroneCAN/UAVCAN page over `crates/mp-dronecan` (node 127, the transfer layer, SLCAN, MAVLinkCAN, multicast, the parameter window, firmware updates, passthroughs, the Inspector) and the Sik Radio page over `crates/mp-sikradio` (the AT/RT session, settings, SiK and RFD900x bootloader uploads), each against a scripted stand-in; the warnings engine (`Warnings/`) with its manager, `warnings.xml` as the C# writes it, the HUD's message and the quick views' colouring; the Onboard OSD page over `ExtLibs/OSDConfigurator` |
 | Updates, crash reports, a package | the planner's own update, in place of `Utilities/Update.cs` and `Updater/Program.cs` (`crates/mp-update`, `updates.md`; the owner's word of 2026-11-18): HELP's Check for Updates and Check for BETA Updates read a release's manifest from this repository's GitHub releases, and Update Now fetches the release, checks its SHA-256, tries the new planner and moves it into place - no second program, no restart with a link open, the Debian package's install given its new package and command, a development build updated when its buttons ask and not checked at start, and neither button in the browser page; `Program.cs`'s `handleException` as a panic hook, the report under `crash-reports/` and the next start's question; `tools/package.sh deb` builds the Debian package, installed and removed in a clean container by a test; the cold start measured at 200 ms to the third frame |
@@ -148,44 +147,35 @@ to look at. An expectation naming a fact that no longer exists is an error, not 
 ## Build and run
 
 ```sh
-cargo build --workspace
+cargo build -p mp-gui --bin planner
 cargo test --workspace
 
-headless-planner watch tcp:127.0.0.1:5760     # ArduPilot SITL
-headless-planner watch udp:14550              # bind and wait for a vehicle
-headless-planner watch file:flight.tlog       # replay a recording
-headless-planner record udp:14550 flight.tlog
-headless-planner param save tcp:127.0.0.1:5760 backup.param
-headless-planner param diff backup.param proposed.param
-headless-planner kml flight.tlog flight.kml
-planner                          # the graphical front end
+./target/debug/planner           # the graphical front end
 ```
 
 A Linux build needs libclang and the kernel's UAPI headers (`linux-libc-dev`): `mp-video`'s V4L2
 bindings run bindgen at build time (`crates/mp-video/Cargo.toml`).
 
-The Windows binaries cross-compile from Linux with MinGW (`gcc-mingw-w64-x86-64` on Debian and
+The Windows binary cross-compiles from Linux with MinGW (`gcc-mingw-w64-x86-64` on Debian and
 Ubuntu; `rust-toolchain.toml` installs the Rust target):
 
 ```sh
-cargo build --target x86_64-pc-windows-gnu -p mp-gui --bin planner -p mp-cli --bin headless-planner
+cargo build --target x86_64-pc-windows-gnu -p mp-gui --bin planner
 ```
 
-Done on 2026-10-03 for the debug profile: `planner.exe` and `headless-planner.exe` import Windows's
-own DLLs and nothing else (no MinGW runtime), the Python engine being RustPython 0.5.0 from the
-owner's fork with two fixes for this target (`Cargo.toml`'s `[patch.crates-io]` says which). They
-have not yet been run on Windows; the Windows 10 VM builds its own, natively, as before. CI's
-cross-compile job builds and links both on every push. A *release* build cannot be cross-compiled:
-gpui's Windows backend compiles its shaders with Microsoft's `fxc.exe` in release builds, and its
-build script does that only when it runs on Windows, so from Linux the release compile stops on
-the missing `shaders_bytes.rs` (tried 2026-10-04). Windows releases are built on Windows - the VM
-(`tools/win10/release-build.ps1`) or the release workflow's Windows job.
+Done on 2026-10-03 for the debug profile: `planner.exe` imports Windows's own DLLs and nothing
+else (no MinGW runtime), the Python engine being RustPython 0.5.0 from the owner's fork with two
+fixes for this target (`Cargo.toml`'s `[patch.crates-io]` says which). A *release* build cannot
+be cross-compiled: gpui's Windows backend compiles its shaders with Microsoft's `fxc.exe` in
+release builds, and its build script does that only when it runs on Windows, so from Linux the
+release compile stops on the missing `shaders_bytes.rs` (tried 2026-10-04). Windows releases are
+built on Windows - the VM (`tools/win10/release-build.ps1`) or the release workflow's Windows job.
 
 A release is made by pushing a tag of "v" and a number (`git tag v0_1 && git push origin v0_1`):
 `.github/workflows/release.yml` builds the planner on Linux (glibc 2.35), Windows and macOS (one
 universal binary for Apple Silicon and Intel) at that tag, opens each once, packages each with the
 licence files, and publishes the downloads, their SHA-256 sums and the release notes as the tag's
-GitHub release. headless-planner is an internal testing tool and is not released.
+GitHub release.
 
 The GUI records every flight without being asked, into its own data directory's `logs` —
 `~/.local/share/MissionPlannerRust/logs` on Linux (`$XDG_DATA_HOME` when set, and never
@@ -206,8 +196,8 @@ place in this application's at every load, and the status line says so once (`cr
 `rehome`, a44244a). Map tiles go to the same place's `gmapcache`. `MP_NO_RECORD` turns recording
 off.
 
-Requires a recent stable Rust (see `rust-toolchain.toml`). `DEV_MACOS.md` is the same process on a
-Mac, with what it measured, through to the release binary.
+Requires a recent stable Rust (see `rust-toolchain.toml`). `DEV_MACOS.md` covers building on a Mac,
+and `DEV_TIPS.md` holds internal developer and testing tools.
 
 **Optional: Node.js, for the local WebAssembly SITL.** The SIMULATION screen's "try local wasm"
 box (ticked by default on macOS, where ArduPilot publishes no native SITL) starts ArduPilot's SITL
@@ -251,7 +241,7 @@ crates/
   mp-terrain           srtm.cs: SRTM tiles, the download queue, getAltitude, proved against the C# DLL
   mp-georef            georefimage.cs: photos matched to a log by time, CAM or TRIG, every output byte for byte to the C#
   mp-video             V4L2 capture, GStreamer pipelines and MJPEG streams for the HUD's camera frame
-  mp-cli               `headless-planner`
+  mp-cli               internal developer/testing CLI (not released; see DEV_TIPS.md)
   mp-gui               `planner`, built on gpui
 xtask/                 codegen and repository invariants
 assets/i18n/           the .ftl per culture, generated from Mission Planner's .resx, with the key map and the zero-loss report
