@@ -405,8 +405,8 @@ jobs:
             cat ../section.md
             echo
             if [ "$CHANNEL" = beta ]; then
-              echo "MissionPlannerRust beta: main as of ${GITHUB_SHA:0:12}, after release ${VERSION}. Replaced by the next beta."
-              echo "HELP > Check for BETA Updates takes a planner to it; the releases are the tagged ones."
+              echo "MissionPlannerRust beta: main as of ${GITHUB_SHA:0:12} (${BUILT%%T*}), after release ${VERSION}."
+              echo "Earlier beta archives remain attached below so you can download and try a prior beta; HELP > Check for BETA Updates always points to the newest beta."
             else
               echo "MissionPlannerRust ${TAG}: Mission Planner, the ground control station for ArduPilot, in Rust."
             fi
@@ -460,16 +460,32 @@ jobs:
             --version "$VERSION" --commit "$GITHUB_SHA" --built "$BUILT" \
             --repository "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --dir . --out ../update.json
           if [ "$CHANNEL" = beta ]; then
-            # One rolling pre-release, there since the `what` job: this beta's downloads beside
-            # the last one's (their names carry the commit), then the manifest, then the last
-            # one's removed. No tag is made or moved and no commit named.
-            old=$(gh release view beta --json assets --jq '.assets[].name')
+            # One rolling pre-release, there since the `what` job: keep all earlier beta archives
+            # attached so users can download and try a prior beta (owner ruling 2026-12-28: NEVER
+            # delete previous beta files). Merge this beta's checksums ahead of any existing
+            # SHA256SUMS.txt so prior betas stay checksummed too, then upload update.json last so
+            # the updater always points to the newest beta.
+            if gh release download beta -p SHA256SUMS.txt -O ../old-sums.txt 2>/dev/null; then
+              python3 - SHA256SUMS.txt ../old-sums.txt <<'PY'
+import pathlib, sys
+new_path, old_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+seen, merged = set(), []
+for src in (new_path, old_path):
+    for line in src.read_text(encoding="utf-8", errors="replace").splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2:
+            name = parts[1].lstrip("*").strip()
+            if name not in seen:
+                seen.add(name)
+                merged.append(line.strip())
+new_path.write_text("\n".join(merged) + "\n", encoding="utf-8")
+PY
+            fi
             gh release upload beta "$@" --clobber
             gh release upload beta ../update.json --clobber
-            gh release edit beta --prerelease --notes-file ../notes.md
-            for name in $old; do
-              [ -e "$name" ] || [ "$name" = update.json ] || gh release delete-asset beta "$name" --yes
-            done
+            gh release edit beta --prerelease \
+              --title "MissionPlannerRust beta (${BUILT%%T*}, ${GITHUB_SHA:0:7})" \
+              --notes-file ../notes.md
           else
             if gh release view "$TAG" > /dev/null 2>&1; then
               gh release upload "$TAG" "$@" --clobber

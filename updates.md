@@ -422,8 +422,11 @@ The steps, the checks afterwards and what to do when a run fails are in
 2. **The beta**: the owner runs the workflow by hand with the channel `beta`
    (`gh workflow run "release builds" -f channel=beta`); it builds the head of `main` and needs no
    tag. The same three builds go into the one pre-release named `beta`, their names carrying the
-   commit, the manifest replaced after they are up and the previous beta's files removed after
-   that. Nothing makes a beta by itself, and the workflow neither makes nor moves a tag. The first
+   date and commit (`beta-YYYY-MM-DD-<sha7>`), the pre-release title updated with the date and
+   commit, `SHA256SUMS.txt` keeping prior betas' hashes, and `update.json` replaced last so the
+   updater always points to the newest beta. Previous beta archives are **never deleted** (owner
+   ruling, 2026-12-28: users may download and try a prior beta directly from the Releases page).
+   Nothing makes a beta by itself, and the workflow neither makes nor moves a tag. The first
    beta run (2026-11-18) was refused its release by GitHub twice ("HTTP 403: Resource not
    accessible by integration") for asking for one at a named commit; the second failed in
    `publish` on a folder named like one of the repository's; the third, run 44297034900 on

@@ -368,10 +368,13 @@ fn a_tag_is_a_stable_release_and_a_run_by_hand_is_no_release() {
         assert!(ok, "{said}");
         assert_eq!(answer(&said, "channel"), "beta");
         assert_eq!(answer(&said, "tag"), "beta");
-        assert_eq!(answer(&said, "label"), "beta-42992d0");
+        let built = answer(&said, "built");
+        let day = &built[..10];
+        let ymd = day.replace('-', "");
+        assert_eq!(answer(&said, "label"), format!("beta-{day}-42992d0"));
         assert_eq!(
             answer(&said, "deb"),
-            format!("{}+beta.42992d0", answer(&said, "version"))
+            format!("{}+beta.{ymd}.42992d0", answer(&said, "version"))
         );
     }
 
@@ -602,13 +605,15 @@ fn write_fixture_release(
 ) -> Vec<String> {
     let dl_dir = root.join("files/releases/download").join(tag);
     std::fs::create_dir_all(&dl_dir).unwrap();
+    let day = &built[..10];
+    let ymd = day.replace('-', "");
     let label = if channel == "beta" {
-        format!("beta-{}", &commit[..7])
+        format!("beta-{day}-{}", &commit[..7])
     } else {
         tag.trim_start_matches('v').to_owned()
     };
     let deb_ver = if channel == "beta" {
-        format!("{version}+beta.{}", &commit[..7])
+        format!("{version}+beta.{ymd}.{}", &commit[..7])
     } else {
         version.to_owned()
     };
@@ -757,7 +762,42 @@ fn github_prevalidation_passes_on_valid_beta_and_stable_and_catches_drift() {
     assert!(ok, "valid fixture must pass:\n{said}");
     assert!(said.contains("0 failed"), "{said}");
 
-    // 1. Stray file left in beta release (like acsimplepids.xml).
+    // Preserved prior beta archives (pre-date and dated) and their checksums in SHA256SUMS.txt
+    // are allowed on the rolling beta pre-release.
+    let mut with_prior_betas = beta_assets.clone();
+    for prior in [
+        "missionplanner-rust_beta-1111111_linux-x86_64.tar.gz",
+        "missionplanner-rust_0.0.1+beta.1111111_amd64.deb",
+        "missionplanner-rust_beta-2026-11-18-2222222_windows-x86_64.zip",
+    ] {
+        with_prior_betas.push(prior.to_owned());
+    }
+    let beta_sums_path = dir.join("files/releases/download/beta/SHA256SUMS.txt");
+    let orig_beta_sums = std::fs::read_to_string(&beta_sums_path).unwrap();
+    std::fs::write(
+        &beta_sums_path,
+        format!(
+            "{orig_beta_sums}{}  missionplanner-rust_beta-1111111_linux-x86_64.tar.gz\n",
+            "a".repeat(64)
+        ),
+    )
+    .unwrap();
+    write_api(
+        serde_json::json!([
+            fixture_release_json("beta", true, &with_prior_betas),
+            stable_json
+        ]),
+        stable_json.clone(),
+        good_tags.clone(),
+    );
+    let (ok, said) = run_check_github(&dir, &["--verify-hashes", "--require-stable-manifest"]);
+    assert!(
+        ok && said.contains("preserved prior beta archive(s)"),
+        "preserved prior beta archives must pass:\n{said}"
+    );
+    std::fs::write(&beta_sums_path, &orig_beta_sums).unwrap();
+
+    // 1. Stray non-beta file left in beta release (like acsimplepids.xml) still fails.
     let mut stray_assets = beta_assets.clone();
     stray_assets.push("acsimplepids.xml".to_owned());
     write_api(
@@ -832,7 +872,7 @@ fn github_prevalidation_passes_on_valid_beta_and_stable_and_catches_drift() {
 
     // 6. Tampered download bytes caught by --verify-hashes.
     let beta_linux = dir.join(format!(
-        "files/releases/download/beta/missionplanner-rust_beta-{}_linux-x86_64.tar.gz",
+        "files/releases/download/beta/missionplanner-rust_beta-2026-11-21-{}_linux-x86_64.tar.gz",
         &beta_commit[..7]
     ));
     let orig_linux = std::fs::read(&beta_linux).unwrap();

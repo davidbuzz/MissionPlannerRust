@@ -51,6 +51,14 @@ HEX40 = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 ISO_UTC = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 VERSION_TAG = re.compile(r"^v(\d+(?:[._]\d+)*)$")
+# Historical beta downloads preserved on the rolling `beta` pre-release (both pre-date `beta-<sha7>`
+# and dated `beta-YYYY-MM-DD-<sha7>` forms).
+PRIOR_BETA_ASSET = re.compile(
+    r"^missionplanner-rust_(?:"
+    r"beta-(?:\d{4}-\d{2}-\d{2}-)?[0-9a-f]{7}_(?:linux-x86_64\.tar\.gz|windows-x86_64\.zip|macos-universal\.tar\.gz)"
+    r"|\d+(?:\.\d+)*\+beta\.(?:\d{8}\.)?[0-9a-f]{7}_amd64\.deb"
+    r")$"
+)
 
 
 class Checker:
@@ -308,11 +316,16 @@ def check_tooling_alignment(chk, root):
         has_tag_push and has_dispatch_beta,
         f"tag_push={has_tag_push}, dispatch_beta={has_dispatch_beta}",
     )
+    chk.check(
+        "release.yml never deletes previous beta archives (gh release delete-asset absent)",
+        "gh release delete-asset" not in release_yml,
+    )
 
     # what.sh tag grammar & beta rules
     chk.check(
-        "what.sh uses git describe --match 'v[0-9]*' and emits tag=beta for beta channel",
-        "--match 'v[0-9]*'" in what_sh and 'channel=beta tag=beta label="beta-${sha:0:7}"' in what_sh,
+        "what.sh uses git describe --match 'v[0-9]*' and emits dated beta label/deb with tag=beta",
+        "--match 'v[0-9]*'" in what_sh
+        and 'channel=beta tag=beta label="beta-${day}-${sha:0:7}" deb="$version+beta.${ymd}.${sha:0:7}"' in what_sh,
     )
 
     return repo_url, repo_slug
@@ -564,28 +577,58 @@ def validate_channel(chk, src, root, channel, release_obj, state, verify_hashes,
         f"got={sorted(assets.keys()) if isinstance(assets, dict) else type(assets).__name__}",
     )
 
-    # GitHub release asset set: exact 7 files (4 downloads + SHA256SUMS.txt + RELEASE_NOTES.md + update.json)
+    # GitHub release asset set:
+    # - stable: exact 7 files (4 downloads + SHA256SUMS.txt + RELEASE_NOTES.md + update.json)
+    # - beta: current beta's 7 files plus any preserved prior beta archives (never deleted; still
+    #   catches stray non-beta files like acsimplepids.xml).
     gh_asset_names = sorted(a["name"] for a in release_obj.get("assets", []))
     manifest_download_names = [
         assets[p]["name"] for p, _ in EXPECTED_PLATFORMS if isinstance(assets, dict) and p in assets and isinstance(assets[p], dict) and "name" in assets[p]
     ]
     expected_gh_assets = sorted([*manifest_download_names, "SHA256SUMS.txt", "RELEASE_NOTES.md", "update.json"])
-    extra_assets = sorted(set(gh_asset_names) - set(expected_gh_assets))
+    raw_extra = sorted(set(gh_asset_names) - set(expected_gh_assets))
     missing_assets = sorted(set(expected_gh_assets) - set(gh_asset_names))
-    chk.check(
-        "GitHub release contains exact 7 expected files (no stray or leftover assets)",
-        not extra_assets and not missing_assets,
-        f"extra={extra_assets}, missing={missing_assets}" if extra_assets or missing_assets else ", ".join(gh_asset_names),
-    )
+    if channel == "beta":
+        prior_betas = [name for name in raw_extra if PRIOR_BETA_ASSET.fullmatch(name)]
+        stray_assets = [name for name in raw_extra if not PRIOR_BETA_ASSET.fullmatch(name)]
+        chk.check(
+            "beta release contains all 7 current files and no stray non-beta assets",
+            not stray_assets and not missing_assets,
+            f"stray={stray_assets}, missing={missing_assets}"
+            if stray_assets or missing_assets
+            else f"7 current + {len(prior_betas)} preserved prior beta archive(s)",
+        )
+        if prior_betas:
+            chk.note("preserved prior beta archives on GitHub", ", ".join(prior_betas))
+    else:
+        chk.check(
+            "GitHub release contains exact 7 expected files (no stray or leftover assets)",
+            not raw_extra and not missing_assets,
+            f"extra={raw_extra}, missing={missing_assets}" if raw_extra or missing_assets else ", ".join(gh_asset_names),
+        )
 
-    # SHA256SUMS.txt cross-check against update.json
+    # SHA256SUMS.txt cross-check against update.json (beta may also retain prior beta checksums)
     sums_url = f"{src.repo_url}/releases/download/{tag}/SHA256SUMS.txt"
     sums_status, sums_raw = src.get_public(sums_url)
     sums_map = parse_sha256sums(sums_raw.decode("utf-8", errors="replace")) if sums_status == 200 else {}
-    chk.check("SHA256SUMS.txt fetched and lists 4 downloads", sums_status == 200 and len(sums_map) == 4, f"HTTP {sums_status}, entries={len(sums_map)}")
+    sums_count_ok = (len(sums_map) >= 4) if channel == "beta" else (len(sums_map) == 4)
+    chk.check(
+        "SHA256SUMS.txt fetched and lists current downloads",
+        sums_status == 200 and sums_count_ok,
+        f"HTTP {sums_status}, entries={len(sums_map)}",
+    )
 
-    expected_label = f"beta-{commit[:7]}" if channel == "beta" else tag.lstrip("v")
-    expected_deb_prefix = f"missionplanner-rust_{version_str}+beta.{commit[:7]}_" if channel == "beta" else f"missionplanner-rust_{version_str}_"
+    day = built[:10] if len(built) >= 10 else ""
+    ymd = day.replace("-", "")
+    if channel == "beta":
+        allowed_labels = (f"beta-{day}-{commit[:7]}", f"beta-{commit[:7]}")
+        allowed_deb_prefixes = (
+            f"missionplanner-rust_{version_str}+beta.{ymd}.{commit[:7]}_",
+            f"missionplanner-rust_{version_str}+beta.{commit[:7]}_",
+        )
+    else:
+        allowed_labels = (tag.lstrip("v"),)
+        allowed_deb_prefixes = (f"missionplanner-rust_{version_str}_",)
 
     for platform, ending in EXPECTED_PLATFORMS:
         entry = assets.get(platform) if isinstance(assets, dict) else None
@@ -597,9 +640,9 @@ def validate_channel(chk, src, root, channel, release_obj, state, verify_hashes,
         sha = entry.get("sha256", "")
         expected_url = f"{src.repo_url}/releases/download/{tag}/{name}"
         name_ok = name.endswith(ending) and (
-            name.startswith(expected_deb_prefix)
+            any(name.startswith(pref) for pref in allowed_deb_prefixes)
             if platform == "linux-x86_64-deb"
-            else name.startswith(f"missionplanner-rust_{expected_label}_")
+            else any(name.startswith(f"missionplanner-rust_{lbl}_") for lbl in allowed_labels)
         )
         chk.check(
             f"{platform}: metadata & naming match {channel} convention",

@@ -19,8 +19,8 @@
 #   channel   stable, beta, or empty for a build that is no release
 #   version   the release's numbers with points, 0.0.2; a beta's are those of the last release
 #             tag before its commit
-#   label     what the downloads' names carry: 0_0_2, or beta-<commit> so that one beta's files
-#             are never taken for another's
+#   label     what the downloads' names carry: 0_0_2, or beta-<YYYY-MM-DD>-<commit> so that every
+#             beta's files sort by date and never collide with an earlier beta's
 #   deb       the Debian package's version, which may hold no underscore
 #   tag       the tag the release is published under
 #   built     now, for every platform's build alike
@@ -33,6 +33,9 @@ numbers() { # a tag's numbers with points, or nothing for a tag that is not numb
 }
 
 sha=${GITHUB_SHA:?}
+built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+day=${built%%T*}
+ymd=${day//-/}
 build=true channel= version= label= deb= tag=
 if [ "${GITHUB_REF_TYPE:-}" = tag ]; then
     tag=${GITHUB_REF_NAME:?}
@@ -43,10 +46,10 @@ elif [ "${WANTED:-none}" = beta ]; then
     last=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$sha" 2>/dev/null) ||
         { say "no release tag before $sha: a beta follows a release"; exit 1; }
     version=$(numbers "$last") || { say "$last is not a release tag"; exit 1; }
-    channel=beta tag=beta label="beta-${sha:0:7}" deb="$version+beta.${sha:0:7}"
-    say "a beta after release $version, from ${sha:0:12}"
+    channel=beta tag=beta label="beta-${day}-${sha:0:7}" deb="$version+beta.${ymd}.${sha:0:7}"
+    say "a beta after release $version, from ${sha:0:12} ($day)"
 else
     say "a build by hand, kept as this run's artifacts: no release"
 fi
 printf '%s\n' "build=$build" "channel=$channel" "version=$version" "label=$label" "deb=$deb" \
-    "tag=$tag" "built=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    "tag=$tag" "built=$built"

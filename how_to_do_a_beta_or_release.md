@@ -239,24 +239,29 @@ ran on; after a fix to the workflow, start a new run instead.
 ### Automated, on GitHub, started by that run
 
 The same five jobs with the same commands, with these differences: `what.sh` answers "a beta"
-with the last release's version and the commit; the `what` job asks GitHub for the pre-release
-named `beta` if there is none (`gh release create beta --prerelease`, nothing attached), before
-anything is built; the builds are told they are the beta channel's; the downloads' names carry
-the commit; `publish` puts the six files into that pre-release by name with `gh release upload
-beta --clobber`, then `update.json`, sets the notes, and removes the last beta's files; the notes
-are on the release's page only - **nothing is committed to the repository**. The workflow names
-no commit to GitHub and makes and moves no tag: GitHub keeps a tag `beta` for the pre-release,
-which it made itself.
+with the last release's version, the build date and the commit; the `what` job asks GitHub for the
+pre-release named `beta` if there is none (`gh release create beta --prerelease`, nothing
+attached), before anything is built; the builds are told they are the beta channel's; the
+downloads' names carry the date and commit (`beta-YYYY-MM-DD-<sha7>`, and `+beta.YYYYMMDD.<sha7>`
+for the `.deb`) so they sort by date and never collide with earlier betas; `publish` merges the
+new checksums ahead of any existing `SHA256SUMS.txt`, uploads the six files into that pre-release
+with `gh release upload beta --clobber`, then uploads `update.json` last, and updates the
+pre-release's title (`MissionPlannerRust beta (YYYY-MM-DD, <sha7>)`) and notes - **previous beta
+archives are NEVER deleted** (owner ruling, 2026-12-28: users may download and run any prior beta
+directly from the Releases page without updating); the notes are on the release's page only -
+**nothing is committed to the repository**. The workflow names no commit to GitHub and makes and
+moves no tag: GitHub keeps a tag `beta` for the pre-release, which it made itself.
 
 ### By hand afterwards, on the Linux box
 
 ```
 gh release view beta --json assets,isPrerelease --jq '.isPrerelease, (.assets[].name)'
+python3 tools/release/check-github.py
 ./target/debug/planner                                          # HELP > Check for BETA Updates
 ```
 
-Seven files are expected: the four downloads, `SHA256SUMS.txt`, `RELEASE_NOTES.md` and
-`update.json`.
+Expect the newest beta's four downloads, `SHA256SUMS.txt`, `RELEASE_NOTES.md`, `update.json`, plus
+any earlier betas' preserved archives.
 
 ## A build to look at, and no release
 
