@@ -1,0 +1,30 @@
+# Starting the planner with a saved link whose host drops SYNs (or stalls DNS) must paint Frame 1
+# immediately instead of freezing on an uninitialised GPU surface (Buzz, 2026-12-28).
+#
+# The claim: with `link = tcp:192.0.2.1:5760` (RFC 5737 TEST-NET-1, whose TCP SYN stalls for
+# CONNECT_TIMEOUT = 5 s), the window paints Frame 1 at once, responds to tab clicks while
+# connecting in the background, and cancels cleanly when the user clicks DISCONNECT.
+#
+# No external link needed. Run as:
+#   tools/gui-test.sh tests/gui/startup-slow-link.gui
+
+env XDG_DATA_HOME $WORK
+env TMPDIR $WORK
+env MP_SETTINGS $WORK/settings.conf
+setup mkdir -p "$WORK/MissionPlannerRust" && printf '<?xml version="1.0" encoding="utf-8"?><Config></Config>' > "$WORK/MissionPlannerRust/config.xml" && printf 'link = tcp:192.0.2.1:5760\n' > "$WORK/settings.conf"
+
+screen fly
+window 1600x1200
+budget 6
+
+# Frame 1 painted immediately while `tcp:192.0.2.1:5760` connects off the UI thread.
+expect screen fly
+expect link.target tcp:192.0.2.1:5760
+# The UI stays live and switches tabs even while the background connect is still in flight.
+click tab-plan
+expect screen plan
+click tab-fly
+expect screen fly
+# If the connect is still in flight, clicking DISCONNECT cancels it immediately.
+click main-connect
+expect link.button CONNECT
