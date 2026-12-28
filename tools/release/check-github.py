@@ -50,14 +50,11 @@ PRE_UPDATER_TAGS = {"v0_0_0", "v0_0_1"}
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 ISO_UTC = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 VERSION_TAG = re.compile(r"^v(\d+(?:[._]\d+)*)$")
-# Historical beta downloads preserved on the rolling `beta` pre-release (both pre-date `beta-<sha7>`
-# and dated `beta-YYYY-MM-DD-<sha7>` forms).
-PRIOR_BETA_ASSET = re.compile(
-    r"^missionplanner-rust_(?:"
-    r"beta-(?:\d{4}-\d{2}-\d{2}-)?[0-9a-f]{7}_(?:linux-x86_64\.tar\.gz|windows-x86_64\.zip|macos-universal\.tar\.gz)"
-    r"|\d+(?:\.\d+)*\+beta\.(?:\d{8}\.)?[0-9a-f]{7}_amd64\.deb"
-    r")$"
+DATED_BETA_TAG = re.compile(r"^beta-(\d{4}-\d{2}-\d{2})-([0-9a-f]{7})$")
+DATED_BETA_ARCHIVE = re.compile(
+    r"^missionplanner-rust_(?:beta-\d{4}-\d{2}-\d{2}-[0-9a-f]{7}_|[^_]+\+beta\.\d{8}\.[0-9a-f]{7}_)"
 )
 
 
@@ -162,7 +159,8 @@ class Source:
 
     def api_json(self, path):
         if self.fixture is not None:
-            name = path.strip("/").replace("/", "_") + ".json"
+            clean = path.split("?", 1)[0]
+            name = clean.strip("/").replace("/", "_") + ".json"
             target = self.fixture / name
             if not target.is_file():
                 raise FileNotFoundError(f"fixture missing {target}")
@@ -317,23 +315,109 @@ def check_tooling_alignment(chk, root):
         f"tag_push={has_tag_push}, dispatch_beta={has_dispatch_beta}",
     )
     chk.check(
-        "release.yml never deletes previous beta archives (gh release delete-asset absent)",
+        "release.yml never deletes previous beta/release archives (gh release delete-asset absent)",
         "gh release delete-asset" not in release_yml,
+    )
+    chk.check(
+        "release.yml creates separate dated/versioned releases per tag for both beta and stable (never uploading archives to the beta pointer)",
+        'gh release create "$TAG" "$@"' in release_yml
+        and '--title "MissionPlannerRust beta ${BUILT%%T*} (${GITHUB_SHA:0:7})"' in release_yml
+        and '--title "MissionPlannerRust $TAG (${BUILT%%T*})"' in release_yml
+        and 'gh release upload beta "$@"' not in release_yml,
     )
 
     # what.sh tag grammar & beta rules
     chk.check(
-        "what.sh uses git describe --match 'v[0-9]*' and emits dated beta label/deb with tag=beta",
+        "what.sh uses git describe --match 'v[0-9]*' and emits separate dated beta tag/label/deb",
         "--match 'v[0-9]*'" in what_sh
-        and 'channel=beta tag=beta label="beta-${day}-${sha:0:7}" deb="$version+beta.${ymd}.${sha:0:7}"' in what_sh,
+        and 'channel=beta tag="beta-${day}-${sha:0:7}" label="beta-${day}-${sha:0:7}" deb="$version+beta.${ymd}.${sha:0:7}"' in what_sh,
     )
 
     return repo_url, repo_slug
 
 
+def check_release_asset_isolation(release_obj, kind):
+    """Verify a single GitHub release holds only its own downloads (no accumulated older releases).
+
+    Returns a list of error strings (empty means clean).
+    """
+    errors = []
+    tag = release_obj.get("tag_name", "")
+    title = release_obj.get("name") or ""
+    assets = sorted(a["name"] for a in release_obj.get("assets", []))
+    endings = [ending for _, ending in EXPECTED_PLATFORMS]
+
+    if kind == "stable":
+        is_pre = tag in PRE_UPDATER_TAGS
+        expected_meta = ["SHA256SUMS.txt"] if is_pre else ["RELEASE_NOTES.md", "SHA256SUMS.txt", "update.json"]
+        ver_nums = parse_version(tag)
+        ver_str = format_version(ver_nums) if ver_nums else ""
+        label = tag[1:] if tag.startswith("v") else tag
+        expected_total = 4 + len(expected_meta)
+        if len(assets) != expected_total:
+            errors.append(f"{tag}: expected {expected_total} assets, found {len(assets)} ({assets})")
+            return errors
+        for meta in expected_meta:
+            if meta not in assets:
+                errors.append(f"{tag}: missing {meta}")
+        remaining = [a for a in assets if a not in expected_meta]
+        for platform, ending in EXPECTED_PLATFORMS:
+            matched = [a for a in remaining if a.endswith(ending)]
+            if len(matched) != 1:
+                errors.append(f"{tag}: expected 1 {platform} asset (*{ending}), found {matched}")
+                continue
+            fname = matched[0]
+            if platform == "linux-x86_64-deb":
+                if not is_pre and not fname.startswith(f"missionplanner-rust_{ver_str}_"):
+                    errors.append(f"{tag}: deb {fname} does not match version {ver_str}")
+            else:
+                if not fname.startswith(f"missionplanner-rust_{label}_"):
+                    errors.append(f"{tag}: archive {fname} does not match release label {label}")
+        if not is_pre:
+            if tag not in title or not DATE_RE.search(title):
+                errors.append(f"{tag}: title {title!r} must include version tag {tag} and YYYY-MM-DD date")
+        return errors
+
+    if kind == "dated-beta":
+        m = DATED_BETA_TAG.fullmatch(tag)
+        if not m:
+            errors.append(f"{tag}: does not match beta-YYYY-MM-DD-<sha7>")
+            return errors
+        day, sha7 = m.group(1), m.group(2)
+        ymd = day.replace("-", "")
+        expected_meta = ["RELEASE_NOTES.md", "SHA256SUMS.txt", "update.json"]
+        if len(assets) != 7:
+            errors.append(f"{tag}: expected 7 assets, found {len(assets)} ({assets})")
+            return errors
+        for meta in expected_meta:
+            if meta not in assets:
+                errors.append(f"{tag}: missing {meta}")
+        remaining = [a for a in assets if a not in expected_meta]
+        deb_re = re.compile(rf"^missionplanner-rust_\d+(?:\.\d+)*\+beta\.{re.escape(ymd)}\.{re.escape(sha7)}_amd64\.deb$")
+        for platform, ending in EXPECTED_PLATFORMS:
+            matched = [a for a in remaining if a.endswith(ending)]
+            if len(matched) != 1:
+                errors.append(f"{tag}: expected 1 {platform} asset (*{ending}), found {matched}")
+                continue
+            fname = matched[0]
+            if platform == "linux-x86_64-deb":
+                if not deb_re.fullmatch(fname):
+                    errors.append(f"{tag}: deb {fname} does not match beta.{ymd}.{sha7}")
+            else:
+                if not fname.startswith(f"missionplanner-rust_{tag}_"):
+                    errors.append(f"{tag}: archive {fname} does not match {tag}")
+        if day not in title or sha7 not in title:
+            errors.append(f"{tag}: title {title!r} must include date {day} and commit {sha7}")
+        return errors
+
+    # Unused fallback
+    _ = endings
+    return errors
+
+
 def check_tags_and_releases(chk, src, root, remote, fixture_mode):
     chk.section("Git tags & GitHub releases alignment")
-    releases = src.api_json("releases")
+    releases = src.api_json("releases?per_page=100")
     if fixture_mode:
         remote_tags_raw = src.api_json("tags")
         remote_tags = {t["name"]: t["commit"]["sha"] for t in remote_tags_raw}
@@ -430,14 +514,70 @@ def check_tags_and_releases(chk, src, root, remote, fixture_mode):
 
     beta_release = beta_releases[0] if beta_releases else None
     chk.check(
-        "GitHub 'beta' release exists and is marked prerelease",
+        "GitHub 'beta' pointer pre-release exists and is marked prerelease",
         beta_release is not None and bool(beta_release.get("prerelease")),
         f"prerelease={beta_release.get('prerelease')}" if beta_release else "missing",
+    )
+    if beta_release is not None:
+        ptr_assets = [a["name"] for a in beta_release.get("assets", [])]
+        bad_ptr_archives = [n for n in ptr_assets if DATED_BETA_ARCHIVE.match(n)]
+        chk.check(
+            "GitHub 'beta' pointer pre-release holds update.json and never accumulates dated beta archives",
+            "update.json" in ptr_assets and not bad_ptr_archives,
+            f"dated_archives_in_pointer={bad_ptr_archives}" if bad_ptr_archives else f"{len(ptr_assets)} asset(s)",
+        )
+
+    releases_by_tag = {r["tag_name"]: r for r in published}
+
+    # Every published GitHub release must be a recognized stream: stable v*, dated beta-*, or beta pointer.
+    unrecognized = []
+    for r in published:
+        t = r.get("tag_name", "")
+        is_pre = bool(r.get("prerelease"))
+        if t == "beta" and is_pre:
+            continue
+        if DATED_BETA_TAG.fullmatch(t) and is_pre:
+            continue
+        if VERSION_TAG.fullmatch(t) and not is_pre:
+            continue
+        unrecognized.append(f"{t} (prerelease={is_pre})")
+    chk.check(
+        "every published GitHub release matches v* (stable), beta-YYYY-MM-DD-<sha7> (beta), or beta pointer",
+        not unrecognized,
+        f"unexpected={unrecognized}" if unrecognized else f"{len(published)} published release(s)",
+    )
+
+    # Anti-accumulation across ALL stable v* releases (not just Latest).
+    stable_isolation_errors = []
+    for r in sorted(full_releases, key=lambda x: x.get("tag_name", "")):
+        if VERSION_TAG.fullmatch(r.get("tag_name", "")):
+            stable_isolation_errors.extend(check_release_asset_isolation(r, "stable"))
+    chk.check(
+        "every stable v* GitHub release is separate, versioned/dated, and holds only its own downloads",
+        not stable_isolation_errors,
+        "; ".join(stable_isolation_errors) if stable_isolation_errors else f"{len(full_releases)} stable release(s)",
+    )
+
+    # Anti-accumulation across ALL dated beta-* pre-releases (not just the newest).
+    dated_betas = [r for r in published if r["tag_name"].startswith("beta-")]
+    non_pre_dated = [r["tag_name"] for r in dated_betas if not r.get("prerelease")]
+    bad_dated_names = [r["tag_name"] for r in dated_betas if not DATED_BETA_TAG.fullmatch(r["tag_name"])]
+    beta_isolation_errors = []
+    for r in sorted(dated_betas, key=lambda x: x.get("tag_name", "")):
+        if r.get("prerelease") and DATED_BETA_TAG.fullmatch(r["tag_name"]):
+            beta_isolation_errors.extend(check_release_asset_isolation(r, "dated-beta"))
+    chk.check(
+        "every dated beta-* GitHub release is well-named, marked prerelease, dated, and holds only its own 7 files",
+        not non_pre_dated and not bad_dated_names and not beta_isolation_errors,
+        f"non_prerelease={non_pre_dated}, bad_name={bad_dated_names}, isolation={beta_isolation_errors}"
+        if non_pre_dated or bad_dated_names or beta_isolation_errors
+        else f"{len(dated_betas)} dated beta pre-release(s)",
     )
 
     return {
         "remote_tags": remote_tags,
         "v_tags_remote": v_tags_remote,
+        "releases_by_tag": releases_by_tag,
         "latest_release": latest_release,
         "beta_release": beta_release,
         "head_sha": head_sha,
@@ -515,7 +655,37 @@ def validate_channel(chk, src, root, channel, release_obj, state, verify_hashes,
 
     chk.check("manifest schema == 1", manifest.get("schema") == EXPECTED_SCHEMA, str(manifest.get("schema")))
     chk.check("manifest channel matches", manifest.get("channel") == channel, str(manifest.get("channel")))
-    chk.check("manifest tag matches release tag", manifest.get("tag") == tag, f"manifest={manifest.get('tag')}, release={tag}")
+
+    manifest_tag = manifest.get("tag", "")
+    if channel == "stable":
+        chk.check("manifest tag matches release tag", manifest_tag == tag, f"manifest={manifest_tag}, release={tag}")
+        target_tag = tag
+        target_release = release_obj
+    else:
+        # For beta, `beta` is the fixed pointer holding update.json, whose `tag` names either
+        # its own separate dated pre-release (`beta-YYYY-MM-DD-<sha7>`) or the legacy `beta` tag.
+        tag_ok = manifest_tag == "beta" or bool(DATED_BETA_TAG.fullmatch(manifest_tag))
+        chk.check(
+            "beta manifest tag is dated beta-YYYY-MM-DD-<sha7> (or legacy beta)",
+            tag_ok,
+            manifest_tag,
+        )
+        target_tag = manifest_tag
+        target_release = state["releases_by_tag"].get(target_tag)
+        if not chk.check(
+            f"target beta pre-release {target_tag!r} exists and is marked prerelease",
+            target_release is not None and bool(target_release.get("prerelease")),
+            f"prerelease={target_release.get('prerelease')}" if target_release else "missing",
+        ):
+            return None
+        if target_tag != "beta":
+            dated_manifest_url = f"{src.repo_url}/releases/download/{target_tag}/update.json"
+            ds, draw = src.get_public(dated_manifest_url)
+            chk.check(
+                f"dated pre-release {target_tag} holds identical update.json",
+                ds == 200 and draw == raw,
+                f"HTTP {ds}, same_bytes={draw == raw}",
+            )
 
     commit = manifest.get("commit", "")
     built = manifest.get("built", "")
@@ -527,11 +697,11 @@ def validate_channel(chk, src, root, channel, release_obj, state, verify_hashes,
 
     # Version alignment with tags
     if channel == "stable":
-        tag_ver = parse_version(tag)
+        tag_ver = parse_version(target_tag)
         chk.check(
             "stable manifest version matches tag numbers",
             parsed_ver == tag_ver,
-            f"version={version_str}, tag={tag}",
+            f"version={version_str}, tag={target_tag}",
         )
     else:
         if not fixture_mode and HEX40.fullmatch(commit):
@@ -554,16 +724,16 @@ def validate_channel(chk, src, root, channel, release_obj, state, verify_hashes,
                     )
             else:
                 chk.note("beta commit not in local git object store", f"{commit[:12]} (run git fetch)")
-        beta_git_tag_sha = state["remote_tags"].get("beta")
+        beta_git_tag_sha = state["remote_tags"].get(target_tag)
         if beta_git_tag_sha and beta_git_tag_sha != commit:
             chk.note(
-                "refs/tags/beta differs from beta update.json commit (expected under tagless beta workflow)",
-                f"git tag beta={beta_git_tag_sha[:12]}, update.json commit={commit[:12]}",
+                f"refs/tags/{target_tag} differs from beta update.json commit",
+                f"git tag {target_tag}={beta_git_tag_sha[:12]}, update.json commit={commit[:12]}",
             )
 
     # notes_url reachable and HTTPS
     notes_url = manifest.get("notes_url", "")
-    expected_notes = f"{src.repo_url}/releases/tag/{tag}"
+    expected_notes = f"{src.repo_url}/releases/tag/{target_tag}"
     chk.check("notes_url matches release page", notes_url == expected_notes, notes_url)
     notes_status = src.check_url_status(notes_url)
     chk.check("notes_url is publicly reachable (HTTP 200)", notes_status == 200, f"HTTP {notes_status}")
@@ -577,44 +747,27 @@ def validate_channel(chk, src, root, channel, release_obj, state, verify_hashes,
         f"got={sorted(assets.keys()) if isinstance(assets, dict) else type(assets).__name__}",
     )
 
-    # GitHub release asset set:
-    # - stable: exact 7 files (4 downloads + SHA256SUMS.txt + RELEASE_NOTES.md + update.json)
-    # - beta: current beta's 7 files plus any preserved prior beta archives (never deleted; still
-    #   catches stray non-beta files like acsimplepids.xml).
-    gh_asset_names = sorted(a["name"] for a in release_obj.get("assets", []))
+    # Target release asset set: exact 7 files (4 downloads + SHA256SUMS.txt + RELEASE_NOTES.md + update.json)
+    gh_asset_names = sorted(a["name"] for a in target_release.get("assets", []))
     manifest_download_names = [
         assets[p]["name"] for p, _ in EXPECTED_PLATFORMS if isinstance(assets, dict) and p in assets and isinstance(assets[p], dict) and "name" in assets[p]
     ]
     expected_gh_assets = sorted([*manifest_download_names, "SHA256SUMS.txt", "RELEASE_NOTES.md", "update.json"])
     raw_extra = sorted(set(gh_asset_names) - set(expected_gh_assets))
     missing_assets = sorted(set(expected_gh_assets) - set(gh_asset_names))
-    if channel == "beta":
-        prior_betas = [name for name in raw_extra if PRIOR_BETA_ASSET.fullmatch(name)]
-        stray_assets = [name for name in raw_extra if not PRIOR_BETA_ASSET.fullmatch(name)]
-        chk.check(
-            "beta release contains all 7 current files and no stray non-beta assets",
-            not stray_assets and not missing_assets,
-            f"stray={stray_assets}, missing={missing_assets}"
-            if stray_assets or missing_assets
-            else f"7 current + {len(prior_betas)} preserved prior beta archive(s)",
-        )
-        if prior_betas:
-            chk.note("preserved prior beta archives on GitHub", ", ".join(prior_betas))
-    else:
-        chk.check(
-            "GitHub release contains exact 7 expected files (no stray or leftover assets)",
-            not raw_extra and not missing_assets,
-            f"extra={raw_extra}, missing={missing_assets}" if raw_extra or missing_assets else ", ".join(gh_asset_names),
-        )
+    chk.check(
+        f"GitHub release {target_tag} contains exact 7 expected files (no stray or leftover assets)",
+        not raw_extra and not missing_assets,
+        f"extra={raw_extra}, missing={missing_assets}" if raw_extra or missing_assets else ", ".join(gh_asset_names),
+    )
 
-    # SHA256SUMS.txt cross-check against update.json (beta may also retain prior beta checksums)
-    sums_url = f"{src.repo_url}/releases/download/{tag}/SHA256SUMS.txt"
+    # SHA256SUMS.txt cross-check against update.json
+    sums_url = f"{src.repo_url}/releases/download/{target_tag}/SHA256SUMS.txt"
     sums_status, sums_raw = src.get_public(sums_url)
     sums_map = parse_sha256sums(sums_raw.decode("utf-8", errors="replace")) if sums_status == 200 else {}
-    sums_count_ok = (len(sums_map) >= 4) if channel == "beta" else (len(sums_map) == 4)
     chk.check(
-        "SHA256SUMS.txt fetched and lists current downloads",
-        sums_status == 200 and sums_count_ok,
+        "SHA256SUMS.txt fetched and lists 4 downloads",
+        sums_status == 200 and len(sums_map) == 4,
         f"HTTP {sums_status}, entries={len(sums_map)}",
     )
 
@@ -627,7 +780,7 @@ def validate_channel(chk, src, root, channel, release_obj, state, verify_hashes,
             f"missionplanner-rust_{version_str}+beta.{commit[:7]}_",
         )
     else:
-        allowed_labels = (tag.lstrip("v"),)
+        allowed_labels = (target_tag.lstrip("v"),)
         allowed_deb_prefixes = (f"missionplanner-rust_{version_str}_",)
 
     for platform, ending in EXPECTED_PLATFORMS:
@@ -638,7 +791,7 @@ def validate_channel(chk, src, root, channel, release_obj, state, verify_hashes,
         url = entry.get("url", "")
         size = entry.get("size")
         sha = entry.get("sha256", "")
-        expected_url = f"{src.repo_url}/releases/download/{tag}/{name}"
+        expected_url = f"{src.repo_url}/releases/download/{target_tag}/{name}"
         name_ok = name.endswith(ending) and (
             any(name.startswith(pref) for pref in allowed_deb_prefixes)
             if platform == "linux-x86_64-deb"

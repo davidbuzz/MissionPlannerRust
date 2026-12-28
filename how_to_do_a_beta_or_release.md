@@ -36,8 +36,8 @@ first may show something to fix; correct this file then.
 
 | | By hand, by the owner, on the Linux box | Automated, on GitHub, after his action |
 |---|---|---|
-| A release | pushes `main`; waits for CI; **pushes the tag** | the three builds, their checks, the packaging, the release notes, the release, `update.json`, the check of what was published, the commit of `RELEASE_NOTES.md` |
-| A beta | pushes `main`; **Run workflow with the channel `beta`** (no tag) | the same, built from the head of `main`, published to the `beta` pre-release; no commit to the repository |
+| A release | pushes `main`; waits for CI; **pushes the tag** | the three builds, their checks, the packaging, the release notes, a separate versioned & dated GitHub Release (`MissionPlannerRust v0_0_X (YYYY-MM-DD)`), `update.json`, the check of what was published, the commit of `RELEASE_NOTES.md` |
+| A beta | pushes `main`; **Run workflow with the channel `beta`** (no tag) | the same, built from the head of `main`, published as its own separate dated pre-release (`beta-YYYY-MM-DD-<sha7>`) with the fixed `beta` pointer pre-release updated to its `update.json`; no commit to the repository |
 | Tests | the checks before and after, below | CI on each push |
 
 ## Prerequisites
@@ -200,7 +200,7 @@ address, the restart from the window, and a second release to update to.
 | **Linux** - GitHub, Ubuntu 22.04 | `tools/package.sh deb` (the release build, stripped, and the `.deb`); `dist/planner --version` held to the version, channel and commit; `xvfb-run dist/planner` once, to open and paint; `tar -czf` the archive; `sha256sum` |
 | **Windows** - GitHub, Windows | `cargo build --release -p mp-gui --bin planner`; `planner.exe --version` held the same way; `planner.exe` once, to open and paint; `Compress-Archive`; `Get-FileHash` |
 | **macOS** - GitHub, macOS | `cargo build --release` for `aarch64-apple-darwin` and for `x86_64-apple-darwin`; `lipo -create` and `strip` into one universal planner; `--version` held the same way; `otool -L` (it links macOS alone); the planner once, to open and paint; `tar -czf`; `shasum -a 256` |
-| **GitHub release** - GitHub, Linux, after all three | `tools/release/notes.py section` (the advisories fixed and the dependency changes since the last release tag); `tools/release/manifest.py write` (`update.json`); `gh release create` with the downloads, marked Latest; `gh release upload update.json`, last; `tools/release/manifest.py verify` on the published address; `tools/release/notes.py prepend`, then `git commit` and `git push origin main` of `RELEASE_NOTES.md` as `github-actions[bot]` |
+| **GitHub release** - GitHub, Linux, after all three | `tools/release/notes.py section` (the advisories fixed and the dependency changes since the last release tag); `tools/release/manifest.py write` (`update.json`); `gh release create "$TAG"` for its own separate versioned & dated GitHub Release (`MissionPlannerRust v0_0_X (YYYY-MM-DD)`, never accumulating earlier releases), marked Latest; `gh release upload "$TAG" update.json`, last; `tools/release/manifest.py verify` on the published address; `tools/release/notes.py prepend`, then `git commit` and `git push origin main` of `RELEASE_NOTES.md` as `github-actions[bot]` |
 
 ### By hand afterwards, on the Linux box
 
@@ -239,29 +239,32 @@ ran on; after a fix to the workflow, start a new run instead.
 ### Automated, on GitHub, started by that run
 
 The same five jobs with the same commands, with these differences: `what.sh` answers "a beta"
-with the last release's version, the build date and the commit; the `what` job asks GitHub for the
-pre-release named `beta` if there is none (`gh release create beta --prerelease`, nothing
-attached), before anything is built; the builds are told they are the beta channel's; the
-downloads' names carry the date and commit (`beta-YYYY-MM-DD-<sha7>`, and `+beta.YYYYMMDD.<sha7>`
-for the `.deb`) so they sort by date and never collide with earlier betas; `publish` merges the
-new checksums ahead of any existing `SHA256SUMS.txt`, uploads the six files into that pre-release
-with `gh release upload beta --clobber`, then uploads `update.json` last, and updates the
-pre-release's title (`MissionPlannerRust beta (YYYY-MM-DD, <sha7>)`) and notes - **previous beta
-archives are NEVER deleted** (owner ruling, 2026-12-28: users may download and run any prior beta
-directly from the Releases page without updating); the notes are on the release's page only -
-**nothing is committed to the repository**. The workflow names no commit to GitHub and makes and
-moves no tag: GitHub keeps a tag `beta` for the pre-release, which it made itself.
+with the last release's version, the build date and the commit (`tag=beta-YYYY-MM-DD-<sha7>`,
+`label=beta-YYYY-MM-DD-<sha7>`, `deb=<ver>+beta.YYYYMMDD.<sha7>`); the `what` job ensures the
+fixed `beta` pointer pre-release exists (`gh release create beta --prerelease`, nothing attached),
+before anything is built; the builds are told they are the beta channel's; `publish` creates a
+**separate dated pre-release** `beta-YYYY-MM-DD-<sha7>` titled `MissionPlannerRust beta YYYY-MM-DD (<sha7>)`
+holding only that beta's exact seven files (its four downloads, `SHA256SUMS.txt`,
+`RELEASE_NOTES.md`, and `update.json`), and then uploads that same `update.json` to the fixed
+`beta` pointer pre-release so **HELP > Check for BETA Updates** (`releases/download/beta/update.json`)
+always finds the newest dated beta — **earlier dated beta pre-releases are never deleted** (owner
+ruling, 2026-12-28: each beta has its own dated pre-release on the Releases page so users can
+download and try any prior beta without updating); the notes are on the release's page only -
+**nothing is committed to the repository**. The workflow names no commit (`--target`) to GitHub
+and asks the owner for no tag.
 
 ### By hand afterwards, on the Linux box
 
 ```
-gh release view beta --json assets,isPrerelease --jq '.isPrerelease, (.assets[].name)'
+gh release list --limit 5
 python3 tools/release/check-github.py
 ./target/debug/planner                                          # HELP > Check for BETA Updates
 ```
 
-Expect the newest beta's four downloads, `SHA256SUMS.txt`, `RELEASE_NOTES.md`, `update.json`, plus
-any earlier betas' preserved archives.
+Expect a new separate dated pre-release `beta-YYYY-MM-DD-<sha7>` holding its exact seven files
+(four downloads, `SHA256SUMS.txt`, `RELEASE_NOTES.md`, `update.json`), plus the fixed `beta`
+pointer pre-release updated with the same `update.json`. Earlier dated betas remain untouched on
+the Releases page.
 
 ## A build to look at, and no release
 

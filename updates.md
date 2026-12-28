@@ -90,12 +90,16 @@ What is missing for updating:
 
 ### 4.1 Channels
 
-- **Stable** is the newest full GitHub release:
-  `releases/latest/download/update.json`.
-- **Beta** is one rolling pre-release under the fixed tag `beta`, replaced when the owner moves
-  that tag and pushes it:
-  `releases/download/beta/update.json`. GitHub's "latest" never points at a pre-release, so the
-  two cannot be confused.
+- **Stable**: each tagged release (`v0_0_2`, `v0_0_3`, ...) gets its own separate versioned & dated
+  GitHub Release (`MissionPlannerRust v0_0_2 (YYYY-MM-DD)`), marked Latest so planners read
+  `releases/latest/download/update.json`. Earlier stable releases stay untouched as separate entries
+  on `/releases`.
+- **Beta**: each manual beta build (`workflow_dispatch`, `channel=beta`) gets its own separate
+  dated GitHub Pre-release (`beta-YYYY-MM-DD-<sha7>`, titled `MissionPlannerRust beta YYYY-MM-DD (<sha7>)`)
+  holding only its own 7 files, and uploads that same `update.json` to the fixed `beta` pointer
+  pre-release (`releases/download/beta/update.json`). Earlier dated betas stay untouched as separate
+  entries on `/releases`. GitHub's "latest" never points at a pre-release, so the two cannot be
+  confused.
 - **Master** is dropped. The C#'s is dead, and beta already is main's newest build.
 
 ### 4.2 The manifest, `update.json`
@@ -225,9 +229,10 @@ part:
 - **`release.yml`**: the three build values (4.3); `publish` writes and uploads `update.json`,
   last, so no manifest is ever visible before its files; a closing step fetches the manifest by
   its public address and checks every asset's hash.
-- **Beta**: the same workflow run for the `beta` channel, publishing to the `beta` pre-release,
-  when the owner runs it by hand. It was first to run nightly as well; he ruled that out the same
-  day (section 7). Each run is about an hour on three platforms.
+- **Beta**: the same workflow run for the `beta` channel, publishing each beta as its own separate
+  dated pre-release (`beta-YYYY-MM-DD-<sha7>`) and updating `update.json` on the fixed `beta`
+  pointer pre-release, when the owner runs it by hand. It was first to run nightly as well; he
+  ruled that out the same day (section 7). Each run is about an hour on three platforms.
 - **Tests**: `mp-update` unit tests for the manifest, the ordering, a hash mismatch, an archive
   entry that escapes, a cancelled download, and the swap with its roll-back in a scratch folder;
   the swap of a running program on CI's Windows runner; `help.gui` against
@@ -421,12 +426,13 @@ The steps, the checks afterwards and what to do when a run fails are in
    attached as `RELEASE_NOTES.md`, and are committed to `main` in that file.
 2. **The beta**: the owner runs the workflow by hand with the channel `beta`
    (`gh workflow run "release builds" -f channel=beta`); it builds the head of `main` and needs no
-   tag. The same three builds go into the one pre-release named `beta`, their names carrying the
-   date and commit (`beta-YYYY-MM-DD-<sha7>`), the pre-release title updated with the date and
-   commit, `SHA256SUMS.txt` keeping prior betas' hashes, and `update.json` replaced last so the
-   updater always points to the newest beta. Previous beta archives are **never deleted** (owner
-   ruling, 2026-12-28: users may download and try a prior beta directly from the Releases page).
-   Nothing makes a beta by itself, and the workflow neither makes nor moves a tag. The first
+   tag from the owner. Each beta is published as its own **separate dated pre-release**
+   (`beta-YYYY-MM-DD-<sha7>`, titled `MissionPlannerRust beta YYYY-MM-DD (<sha7>)`) holding only
+   that beta's seven files, and the same `update.json` is uploaded to the fixed `beta` pointer
+   pre-release (`releases/download/beta/update.json`) so **HELP > Check for BETA Updates** always
+   finds the newest dated beta. Earlier dated beta pre-releases are **never deleted** (owner
+   ruling, 2026-12-28: each beta stays cleanly archived on its own dated pre-release on `/releases`).
+   Nothing makes a beta by itself. The first
    beta run (2026-11-18) was refused its release by GitHub twice ("HTTP 403: Resource not
    accessible by integration") for asking for one at a named commit; the second failed in
    `publish` on a folder named like one of the repository's; the third, run 44297034900 on

@@ -3,8 +3,10 @@
 # 4.3 and 5): its first job runs this and the build jobs take its answers.
 #
 #   a release tag pushed (v0_0_2)   the stable channel's release 0.0.2, published under that tag
-#   by hand, channel beta           the beta channel's: the head of main, published in the one
-#                                   pre-release named "beta". No tag is asked of the owner.
+#   by hand, channel beta           the beta channel's: the head of main, published as its own
+#                                   separate dated pre-release (beta-YYYY-MM-DD-<sha7>), with the
+#                                   fixed `beta` pre-release holding update.json pointing to it.
+#                                   No tag is asked of the owner.
 #   by hand, no channel             a build kept as the run's artifacts: no release, and a planner
 #                                   that calls itself a development build
 #
@@ -46,7 +48,7 @@ elif [ "${WANTED:-none}" = beta ]; then
     last=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$sha" 2>/dev/null) ||
         { say "no release tag before $sha: a beta follows a release"; exit 1; }
     version=$(numbers "$last") || { say "$last is not a release tag"; exit 1; }
-    channel=beta tag=beta label="beta-${day}-${sha:0:7}" deb="$version+beta.${ymd}.${sha:0:7}"
+    channel=beta tag="beta-${day}-${sha:0:7}" label="beta-${day}-${sha:0:7}" deb="$version+beta.${ymd}.${sha:0:7}"
     say "a beta after release $version, from ${sha:0:12} ($day)"
 else
     say "a build by hand, kept as this run's artifacts: no release"

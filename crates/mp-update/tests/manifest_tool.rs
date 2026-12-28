@@ -367,10 +367,10 @@ fn a_tag_is_a_stable_release_and_a_run_by_hand_is_no_release() {
         ]);
         assert!(ok, "{said}");
         assert_eq!(answer(&said, "channel"), "beta");
-        assert_eq!(answer(&said, "tag"), "beta");
         let built = answer(&said, "built");
         let day = &built[..10];
         let ymd = day.replace('-', "");
+        assert_eq!(answer(&said, "tag"), format!("beta-{day}-42992d0"));
         assert_eq!(answer(&said, "label"), format!("beta-{day}-42992d0"));
         assert_eq!(
             answer(&said, "deb"),
@@ -678,6 +678,10 @@ fn write_fixture_release(
             let latest_dir = root.join("files/releases/latest/download");
             std::fs::create_dir_all(&latest_dir).unwrap();
             std::fs::copy(dl_dir.join("update.json"), latest_dir.join("update.json")).unwrap();
+        } else if tag != "beta" {
+            let ptr_dir = root.join("files/releases/download/beta");
+            std::fs::create_dir_all(&ptr_dir).unwrap();
+            std::fs::copy(dl_dir.join("update.json"), ptr_dir.join("update.json")).unwrap();
         }
     }
     let page = root.join("files/releases/tag").join(tag);
@@ -686,13 +690,19 @@ fn write_fixture_release(
     names
 }
 
-fn fixture_release_json(tag: &str, prerelease: bool, assets: &[String]) -> serde_json::Value {
+fn fixture_release_json(
+    tag: &str,
+    title: &str,
+    prerelease: bool,
+    assets: &[String],
+) -> serde_json::Value {
     let list: Vec<serde_json::Value> = assets
         .iter()
         .map(|name| serde_json::json!({ "name": name }))
         .collect();
     serde_json::json!({
         "tag_name": tag,
+        "name": title,
         "draft": false,
         "prerelease": prerelease,
         "assets": list,
@@ -712,33 +722,99 @@ fn run_check_github(fixture: &Path, extra: &[&str]) -> (bool, String) {
     (out.status.success(), combined)
 }
 
-/// `tools/release/check-github.py` validates both the `beta` and `stable` streams plus tooling
-/// alignment, and fails loudly on every drift class (stray asset, hash mismatch, wrong prerelease
-/// flag, stale Latest release, bad tag grammar, missing manifest).
+/// `tools/release/check-github.py` validates both the `beta` and `stable` streams (current and
+/// historical releases) plus tooling alignment, and fails loudly on every drift class: accumulated
+/// older files in either stream, dated beta archive uploaded to the `beta` pointer, missing date in
+/// title, unrecognized release tag, stale pointer manifest, hash mismatch, wrong prerelease flag,
+/// stale Latest release, bad tag grammar, and missing manifest.
 #[test]
 fn github_prevalidation_passes_on_valid_beta_and_stable_and_catches_drift() {
     let dir = scratch("check-github");
+    let v2_commit = COMMIT;
+    let v3_commit = "33333332851dfb9da0be6328c567df5e23f4a34d";
+    let old_beta_commit = "11111112851dfb9da0be6328c567df5e23f4a34d";
     let beta_commit = "89e71ed2851dfb9da0be6328c567df5e23f4a34d";
-    let stable_assets = write_fixture_release(
+    let old_beta_tag = "beta-2026-11-18-1111111";
+    let beta_tag = "beta-2026-11-21-89e71ed";
+
+    // Separate stable releases: pre-updater v0_0_1 + two post-updater releases (v0_0_2, v0_0_3 Latest).
+    let v1_assets = write_fixture_release(
+        &dir,
+        "stable",
+        "v0_0_1",
+        "0.0.1",
+        "00000002851dfb9da0be6328c567df5e23f4a34d",
+        "2026-10-06T03:10:00Z",
+        false,
+    );
+    let v2_assets = write_fixture_release(
         &dir,
         "stable",
         "v0_0_2",
         "0.0.2",
-        COMMIT,
+        v2_commit,
         BUILT,
+        true,
+    );
+    let v3_assets = write_fixture_release(
+        &dir,
+        "stable",
+        "v0_0_3",
+        "0.0.3",
+        v3_commit,
+        "2026-11-22T03:10:00Z",
+        true,
+    );
+    // Earlier dated beta pre-release stays untouched on GitHub alongside the newer one.
+    let old_beta_assets = write_fixture_release(
+        &dir,
+        "beta",
+        old_beta_tag,
+        "0.0.3",
+        old_beta_commit,
+        "2026-11-18T03:10:00Z",
         true,
     );
     let beta_assets = write_fixture_release(
         &dir,
         "beta",
-        "beta",
-        "0.0.2",
+        beta_tag,
+        "0.0.3",
         beta_commit,
         "2026-11-21T03:10:00Z",
         true,
     );
-    let stable_json = fixture_release_json("v0_0_2", false, &stable_assets);
-    let beta_json = fixture_release_json("beta", true, &beta_assets);
+    let v1_json = fixture_release_json("v0_0_1", "MissionPlannerRust v0_0_1", false, &v1_assets);
+    let v2_json = fixture_release_json(
+        "v0_0_2",
+        "MissionPlannerRust v0_0_2 (2026-11-20)",
+        false,
+        &v2_assets,
+    );
+    let v3_json = fixture_release_json(
+        "v0_0_3",
+        "MissionPlannerRust v0_0_3 (2026-11-22)",
+        false,
+        &v3_assets,
+    );
+    let old_beta_json = fixture_release_json(
+        old_beta_tag,
+        "MissionPlannerRust beta 2026-11-18 (1111111)",
+        true,
+        &old_beta_assets,
+    );
+    let beta_json = fixture_release_json(
+        beta_tag,
+        "MissionPlannerRust beta 2026-11-21 (89e71ed)",
+        true,
+        &beta_assets,
+    );
+    let beta_pointer_json = fixture_release_json(
+        "beta",
+        "MissionPlannerRust beta (latest: 2026-11-21, 89e71ed)",
+        true,
+        &["update.json".to_owned()],
+    );
     let write_api = |releases: serde_json::Value,
                      latest: serde_json::Value,
                      tags: serde_json::Value| {
@@ -748,92 +824,172 @@ fn github_prevalidation_passes_on_valid_beta_and_stable_and_catches_drift() {
         std::fs::write(dir.join("main_sha.txt"), beta_commit).unwrap();
     };
     let good_tags = serde_json::json!([
-        { "name": "v0_0_2", "commit": { "sha": COMMIT } },
-        { "name": "beta", "commit": { "sha": beta_commit } },
+        { "name": "v0_0_1", "commit": { "sha": "00000002851dfb9da0be6328c567df5e23f4a34d" } },
+        { "name": "v0_0_2", "commit": { "sha": v2_commit } },
+        { "name": "v0_0_3", "commit": { "sha": v3_commit } },
+        { "name": old_beta_tag, "commit": { "sha": old_beta_commit } },
+        { "name": beta_tag, "commit": { "sha": beta_commit } },
+        { "name": "beta", "commit": { "sha": old_beta_commit } },
     ]);
-    write_api(
-        serde_json::json!([beta_json, stable_json]),
-        stable_json.clone(),
-        good_tags.clone(),
-    );
+    let good_releases = serde_json::json!([
+        beta_pointer_json,
+        beta_json,
+        old_beta_json,
+        v3_json,
+        v2_json,
+        v1_json
+    ]);
+    write_api(good_releases.clone(), v3_json.clone(), good_tags.clone());
 
-    // Clean state: both beta and stable pass with --verify-hashes and --require-stable-manifest.
+    // Clean state: separate dated beta pre-releases + fixed beta pointer + 3 separate stable releases all pass.
     let (ok, said) = run_check_github(&dir, &["--verify-hashes", "--require-stable-manifest"]);
     assert!(ok, "valid fixture must pass:\n{said}");
     assert!(said.contains("0 failed"), "{said}");
+    assert!(said.contains("3 stable release(s)"), "{said}");
+    assert!(said.contains("2 dated beta pre-release(s)"), "{said}");
 
-    // Preserved prior beta archives (pre-date and dated) and their checksums in SHA256SUMS.txt
-    // are allowed on the rolling beta pre-release.
-    let mut with_prior_betas = beta_assets.clone();
-    for prior in [
-        "missionplanner-rust_beta-1111111_linux-x86_64.tar.gz",
-        "missionplanner-rust_0.0.1+beta.1111111_amd64.deb",
-        "missionplanner-rust_beta-2026-11-18-2222222_windows-x86_64.zip",
-    ] {
-        with_prior_betas.push(prior.to_owned());
-    }
-    let beta_sums_path = dir.join("files/releases/download/beta/SHA256SUMS.txt");
-    let orig_beta_sums = std::fs::read_to_string(&beta_sums_path).unwrap();
-    std::fs::write(
-        &beta_sums_path,
-        format!(
-            "{orig_beta_sums}{}  missionplanner-rust_beta-1111111_linux-x86_64.tar.gz\n",
-            "a".repeat(64)
-        ),
-    )
-    .unwrap();
+    // 1. Accumulated older beta archive inside a dated beta pre-release fails.
+    let mut accumulated_beta = beta_assets.clone();
+    accumulated_beta.push(old_beta_assets[0].clone());
     write_api(
         serde_json::json!([
-            fixture_release_json("beta", true, &with_prior_betas),
-            stable_json
+            beta_pointer_json,
+            fixture_release_json(
+                beta_tag,
+                "MissionPlannerRust beta 2026-11-21 (89e71ed)",
+                true,
+                &accumulated_beta
+            ),
+            old_beta_json,
+            v3_json,
+            v2_json,
+            v1_json
         ]),
-        stable_json.clone(),
-        good_tags.clone(),
-    );
-    let (ok, said) = run_check_github(&dir, &["--verify-hashes", "--require-stable-manifest"]);
-    assert!(
-        ok && said.contains("preserved prior beta archive(s)"),
-        "preserved prior beta archives must pass:\n{said}"
-    );
-    std::fs::write(&beta_sums_path, &orig_beta_sums).unwrap();
-
-    // 1. Stray non-beta file left in beta release (like acsimplepids.xml) still fails.
-    let mut stray_assets = beta_assets.clone();
-    stray_assets.push("acsimplepids.xml".to_owned());
-    write_api(
-        serde_json::json!([
-            fixture_release_json("beta", true, &stray_assets),
-            stable_json
-        ]),
-        stable_json.clone(),
+        v3_json.clone(),
         good_tags.clone(),
     );
     let (ok, said) = run_check_github(&dir, &[]);
-    assert!(!ok && said.contains("acsimplepids.xml"), "{said}");
+    assert!(!ok && said.contains(&old_beta_assets[0]), "{said}");
 
-    // 2. beta accidentally NOT marked prerelease.
+    // 2. Accumulated older stable archive inside an older stable release (v0_0_2) fails.
+    let mut accumulated_stable = v2_assets.clone();
+    accumulated_stable.push(v1_assets[0].clone());
     write_api(
         serde_json::json!([
-            fixture_release_json("beta", false, &beta_assets),
-            stable_json
+            beta_pointer_json,
+            beta_json,
+            old_beta_json,
+            v3_json,
+            fixture_release_json(
+                "v0_0_2",
+                "MissionPlannerRust v0_0_2 (2026-11-20)",
+                false,
+                &accumulated_stable
+            ),
+            v1_json
         ]),
-        stable_json.clone(),
+        v3_json.clone(),
         good_tags.clone(),
     );
     let (ok, said) = run_check_github(&dir, &[]);
     assert!(
-        !ok && said.contains("GitHub 'beta' release exists and is marked prerelease"),
+        !ok && said.contains("every stable v* GitHub release is separate") && said.contains("v0_0_2"),
         "{said}"
     );
 
-    // 3. Remote has a higher v* tag than Latest (v0_0_3 exists while Latest is still v0_0_2).
+    // 3. Dated beta archive mistakenly uploaded into the fixed `beta` pointer pre-release fails.
     write_api(
-        serde_json::json!([beta_json, stable_json]),
-        stable_json.clone(),
         serde_json::json!([
-            { "name": "v0_0_2", "commit": { "sha": COMMIT } },
-            { "name": "v0_0_3", "commit": { "sha": beta_commit } },
-            { "name": "beta", "commit": { "sha": beta_commit } },
+            fixture_release_json(
+                "beta",
+                "MissionPlannerRust beta (latest: 2026-11-21, 89e71ed)",
+                true,
+                &["update.json".to_owned(), beta_assets[0].clone()]
+            ),
+            beta_json,
+            old_beta_json,
+            v3_json,
+            v2_json,
+            v1_json
+        ]),
+        v3_json.clone(),
+        good_tags.clone(),
+    );
+    let (ok, said) = run_check_github(&dir, &[]);
+    assert!(
+        !ok && said.contains("never accumulates dated beta archives"),
+        "{said}"
+    );
+
+    // 4. Post-updater stable release missing a date in its title fails.
+    write_api(
+        serde_json::json!([
+            beta_pointer_json,
+            beta_json,
+            old_beta_json,
+            fixture_release_json("v0_0_3", "MissionPlannerRust v0_0_3", false, &v3_assets),
+            v2_json,
+            v1_json
+        ]),
+        v3_json.clone(),
+        good_tags.clone(),
+    );
+    let (ok, said) = run_check_github(&dir, &[]);
+    assert!(!ok && said.contains("YYYY-MM-DD date"), "{said}");
+
+    // 5. Unrecognized GitHub release tag fails.
+    write_api(
+        serde_json::json!([
+            beta_pointer_json,
+            beta_json,
+            old_beta_json,
+            v3_json,
+            v2_json,
+            v1_json,
+            fixture_release_json("rolling-stable", "Oops", false, &v3_assets)
+        ]),
+        v3_json.clone(),
+        good_tags.clone(),
+    );
+    let (ok, said) = run_check_github(&dir, &[]);
+    assert!(!ok && said.contains("rolling-stable"), "{said}");
+
+    // 6. Dated beta accidentally NOT marked prerelease.
+    write_api(
+        serde_json::json!([
+            beta_pointer_json,
+            fixture_release_json(
+                beta_tag,
+                "MissionPlannerRust beta 2026-11-21 (89e71ed)",
+                false,
+                &beta_assets
+            ),
+            old_beta_json,
+            v3_json,
+            v2_json,
+            v1_json
+        ]),
+        v3_json.clone(),
+        good_tags.clone(),
+    );
+    let (ok, said) = run_check_github(&dir, &[]);
+    assert!(
+        !ok && said.contains("every dated beta-* GitHub release is well-named, marked prerelease"),
+        "{said}"
+    );
+
+    // 7. Remote has a higher v* tag than Latest (v0_0_4 exists while Latest is still v0_0_3).
+    write_api(
+        good_releases.clone(),
+        v3_json.clone(),
+        serde_json::json!([
+            { "name": "v0_0_1", "commit": { "sha": "00000002851dfb9da0be6328c567df5e23f4a34d" } },
+            { "name": "v0_0_2", "commit": { "sha": v2_commit } },
+            { "name": "v0_0_3", "commit": { "sha": v3_commit } },
+            { "name": "v0_0_4", "commit": { "sha": beta_commit } },
+            { "name": old_beta_tag, "commit": { "sha": old_beta_commit } },
+            { "name": beta_tag, "commit": { "sha": beta_commit } },
+            { "name": "beta", "commit": { "sha": old_beta_commit } },
         ]),
     );
     let (ok, said) = run_check_github(&dir, &[]);
@@ -842,37 +998,47 @@ fn github_prevalidation_passes_on_valid_beta_and_stable_and_catches_drift() {
         "{said}"
     );
 
-    // 4. Bad v* tag name on remote.
+    // 8. Bad v* tag name on remote.
     write_api(
-        serde_json::json!([beta_json, stable_json]),
-        stable_json.clone(),
+        good_releases.clone(),
+        v3_json.clone(),
         serde_json::json!([
-            { "name": "v0_0_2", "commit": { "sha": COMMIT } },
+            { "name": "v0_0_1", "commit": { "sha": "00000002851dfb9da0be6328c567df5e23f4a34d" } },
+            { "name": "v0_0_2", "commit": { "sha": v2_commit } },
+            { "name": "v0_0_3", "commit": { "sha": v3_commit } },
             { "name": "vnext", "commit": { "sha": beta_commit } },
-            { "name": "beta", "commit": { "sha": beta_commit } },
+            { "name": beta_tag, "commit": { "sha": beta_commit } },
+            { "name": "beta", "commit": { "sha": old_beta_commit } },
         ]),
     );
     let (ok, said) = run_check_github(&dir, &[]);
     assert!(!ok && said.contains("vnext"), "{said}");
 
     // Restore valid API JSON for file-level tamper checks.
-    write_api(
-        serde_json::json!([beta_json, stable_json]),
-        stable_json.clone(),
-        good_tags.clone(),
-    );
+    write_api(good_releases, v3_json, good_tags);
 
-    // 5. SHA256SUMS.txt disagrees with update.json.
-    let beta_sums = dir.join("files/releases/download/beta/SHA256SUMS.txt");
+    // 9. Beta pointer update.json out of sync with dated beta pre-release update.json.
+    let dated_manifest = dir.join(format!("files/releases/download/{beta_tag}/update.json"));
+    let orig_dated = std::fs::read(&dated_manifest).unwrap();
+    std::fs::write(&dated_manifest, b"{}\n").unwrap();
+    let (ok, said) = run_check_github(&dir, &[]);
+    assert!(
+        !ok && said.contains("holds identical update.json"),
+        "{said}"
+    );
+    std::fs::write(&dated_manifest, orig_dated).unwrap();
+
+    // 10. SHA256SUMS.txt disagrees with update.json.
+    let beta_sums = dir.join(format!("files/releases/download/{beta_tag}/SHA256SUMS.txt"));
     let orig_sums = std::fs::read_to_string(&beta_sums).unwrap();
     std::fs::write(&beta_sums, orig_sums.replace('0', "1")).unwrap();
     let (ok, said) = run_check_github(&dir, &[]);
     assert!(!ok && said.contains("SHA256SUMS.txt agrees with update.json"), "{said}");
     std::fs::write(&beta_sums, orig_sums).unwrap();
 
-    // 6. Tampered download bytes caught by --verify-hashes.
+    // 11. Tampered download bytes caught by --verify-hashes.
     let beta_linux = dir.join(format!(
-        "files/releases/download/beta/missionplanner-rust_beta-2026-11-21-{}_linux-x86_64.tar.gz",
+        "files/releases/download/{beta_tag}/missionplanner-rust_beta-2026-11-21-{}_linux-x86_64.tar.gz",
         &beta_commit[..7]
     ));
     let orig_linux = std::fs::read(&beta_linux).unwrap();
@@ -881,23 +1047,22 @@ fn github_prevalidation_passes_on_valid_beta_and_stable_and_catches_drift() {
     assert!(!ok && said.contains("public download size & SHA-256 verified"), "{said}");
     std::fs::write(&beta_linux, orig_linux).unwrap();
 
-    // 7. Missing update.json on a post-updater stable release (v0_0_2) fails even without flag.
+    // 12. Missing update.json on a post-updater stable release (v0_0_3) fails even without flag.
     let latest_manifest = dir.join("files/releases/latest/download/update.json");
     std::fs::remove_file(&latest_manifest).unwrap();
     let (ok, said) = run_check_github(&dir, &[]);
     assert!(!ok && said.contains("HTTP 404"), "{said}");
 
-    // 8. Pre-updater v0_0_1 without update.json passes with a note by default (still verifying
+    // 13. Pre-updater v0_0_1 without update.json passes with a note by default (still verifying
     // SHA256SUMS.txt + 4 downloads), and fails when --require-stable-manifest is given.
-    let pre_assets =
-        write_fixture_release(&dir, "stable", "v0_0_1", "0.0.1", COMMIT, BUILT, false);
-    let pre_json = fixture_release_json("v0_0_1", false, &pre_assets);
     write_api(
-        serde_json::json!([beta_json, pre_json]),
-        pre_json,
+        serde_json::json!([beta_pointer_json, beta_json, old_beta_json, v1_json]),
+        v1_json,
         serde_json::json!([
-            { "name": "v0_0_1", "commit": { "sha": COMMIT } },
-            { "name": "beta", "commit": { "sha": beta_commit } },
+            { "name": "v0_0_1", "commit": { "sha": "00000002851dfb9da0be6328c567df5e23f4a34d" } },
+            { "name": old_beta_tag, "commit": { "sha": old_beta_commit } },
+            { "name": beta_tag, "commit": { "sha": beta_commit } },
+            { "name": "beta", "commit": { "sha": old_beta_commit } },
         ]),
     );
     let (ok, said) = run_check_github(&dir, &["--verify-hashes"]);
