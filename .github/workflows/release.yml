@@ -1,4 +1,4 @@
-name: release builds
+name: release and beta builds
 
 # The release planner for Linux, Windows and macOS, built natively from one commit, opened and
 # painted once, packaged with the licence files, and kept as this run's artifacts for the owner to
