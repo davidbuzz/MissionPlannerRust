@@ -5232,6 +5232,15 @@ fn main() {
         mp_os::fs::preload_from_page();
         gpui_web::init_logging();
     }
+    // Always emit the `--version` line as the very first line of output on every launch (and
+    // flush immediately so piped/redirected logs capture it right away). The updater's `--version`
+    // trial also reads this exact line (`mp_update::install::trial`).
+    let version = mp_update::identity::version_line("planner", &mp_update::identity::this_build());
+    #[cfg(target_family = "wasm")]
+    log::info!("{version}");
+    println!("{version}");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+
     // First: what gpui cannot do - open a Metal device, load a font - it says only through `log`.
     stderr_log::install();
     let raw: Vec<String> = std::env::args().skip(1).collect();
@@ -5242,12 +5251,6 @@ fn main() {
         return;
     }
     if raw.iter().any(|a| a == "--version" || a == "-V") {
-        // What this build is: a release, by its version, channel and commit, or a development
-        // build. The updater's trial of a new planner reads this line (mp_update::install).
-        println!(
-            "{}",
-            mp_update::identity::version_line("planner", &mp_update::identity::this_build())
-        );
         return;
     }
 
