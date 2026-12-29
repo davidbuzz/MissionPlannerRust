@@ -24,6 +24,11 @@ budget 6
 
 expect screen help
 expect help.build ~ (development build)
+expect window.title ~ MissionPlannerRust
+expect window.title ~ (development build)
+expect header.version.drawn ~ dev
+expect help.version.drawn ~ Version: MissionPlannerRust
+expect help.version.drawn ~ (development build)
 
 # Nothing asked at startup.
 expect help.flow idle

@@ -35,8 +35,12 @@ budget 8
 
 expect screen help
 
-# What this planner is, and nothing asked at startup.
+# What this planner is (both in the facts and rendered in the window title, header and HELP page),
+# and nothing asked at startup.
 expect help.build planner 0.0.1 (stable, commit 0570c61aa1b2, built 2026-10-06T11:00:00Z)
+expect window.title MissionPlannerRust 0.0.1 (stable, commit 0570c61aa1b2, built 2026-10-06T11:00:00Z)
+expect header.version.drawn 0.0.1 (0570c61)
+expect help.version.drawn Version: MissionPlannerRust 0.0.1 (stable, commit 0570c61aa1b2, built 2026-10-06T11:00:00Z)
 expect help.updates true
 expect help.flow idle
 expect help.last none

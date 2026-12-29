@@ -838,6 +838,21 @@ impl Help {
         self.flow = Flow::Idle;
     }
 
+    /// What this build is: the release or development identity the updater compares against.
+    #[must_use]
+    pub const fn build(&self) -> &Identity {
+        &self.build
+    }
+
+    /// The version line displayed on the HELP screen so the user can see which build is running.
+    #[must_use]
+    pub fn version_banner(&self) -> String {
+        format!(
+            "Version: {}",
+            mp_update::identity::version_line(crate::PRODUCT_NAME, &self.build)
+        )
+    }
+
     /// The facts a UI test asserts on.
     pub fn record_facts(&self) {
         use crate::facts::record;
@@ -1027,6 +1042,27 @@ pub fn screen(
     let help = &this.help;
     let enabled = !help.busy();
     let (tx, ty, tw, th) = TEXT_BOX;
+    let version_text = help.version_banner();
+    crate::facts::record("help.version.drawn", &version_text);
+    // Above `richTextBox1` (which starts at y = 80): always visible on HELP so the user can tell
+    // at a glance which version, channel, commit and build date the updater is comparing against.
+    let version_box = div()
+        .id("help-version")
+        .absolute()
+        .left(px(tx))
+        .top(px(24.0))
+        .right(px(PAGE.0 - tx - tw))
+        .h(px(44.0))
+        .px_2()
+        .py_1()
+        .border_1()
+        .border_color(rgb(theme::BORDER))
+        .bg(rgb(theme::PANEL))
+        .flex()
+        .items_center()
+        .text_xs()
+        .text_color(rgb(theme::TEXT))
+        .child(version_text);
     let text_box = crate::probe::measured("help-text", div())
         .id("help-text")
         .absolute()
@@ -1184,6 +1220,7 @@ pub fn screen(
         .min_h(px(PAGE.1))
         .min_w(px(PAGE.0))
         .bg(rgb(theme::BG))
+        .child(version_box)
         .child(text_box)
         // Not in a web page: `BUT_betaupdate.Visible = false`. `// C#: GCSViews/Help.cs:27-31`
         .children(Help::updates_shown().then_some(update_check))
@@ -1727,6 +1764,28 @@ mod tests {
         assert_eq!(after_install(false, true), AfterInstall::Later);
         assert_eq!(after_install(true, false), AfterInstall::Named);
         assert_eq!(after_install(true, true), AfterInstall::Named);
+    }
+
+    /// The HELP screen displays the exact build identity the updater compares against.
+    #[test]
+    fn the_version_banner_reports_the_builds_identity() {
+        let dir = scratch("version-banner");
+        let mut help = release_0_0_1(&dir);
+        assert_eq!(
+            help.version_banner(),
+            "Version: MissionPlannerRust 0.0.1 (stable, commit 0570c61aa1b2, built 2026-10-06T11:00:00Z)"
+        );
+        help.build = build("0.0.1", "beta", NEW_COMMIT, "2026-11-25T02:00:00Z");
+        assert_eq!(
+            help.version_banner(),
+            "Version: MissionPlannerRust 0.0.1 (beta, commit 42992d086a78, built 2026-11-25T02:00:00Z)"
+        );
+        help.build = Identity::development("0.0.0");
+        assert_eq!(
+            help.version_banner(),
+            "Version: MissionPlannerRust 0.0.0 (development build)"
+        );
+        mp_os::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     #[test]

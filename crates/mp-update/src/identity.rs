@@ -130,6 +130,20 @@ impl Identity {
     pub fn short_commit(&self) -> &str {
         short(&self.commit)
     }
+
+    /// A compact label for narrow UI chrome (such as the top header): version, channel when beta,
+    /// and the commit's first seven characters, or `<version> dev` for a development build.
+    #[must_use]
+    pub fn short_label(&self) -> String {
+        if !self.stamped {
+            return format!("{} dev", self.version);
+        }
+        let sha: String = self.commit.chars().take(7).collect();
+        match self.channel {
+            Channel::Stable => format!("{} ({sha})", self.version),
+            Channel::Beta => format!("{} beta ({sha})", self.version),
+        }
+    }
 }
 
 /// A commit's first twelve characters.
@@ -241,10 +255,20 @@ mod tests {
             Some("stable"),
             Some("2026-11-20T03:10:00Z"),
         );
+        let identity = identity.unwrap();
         assert_eq!(
-            version_line("planner", &identity.unwrap()),
+            version_line("planner", &identity),
             "planner 0.0.2 (stable, commit 42992d086a78, built 2026-11-20T03:10:00Z)"
         );
+        assert_eq!(identity.short_label(), "0.0.2 (42992d0)");
+        let beta = Identity::from_values(
+            Some("0.0.1"),
+            Some(COMMIT),
+            Some("beta"),
+            Some("2026-11-18T11:42:11Z"),
+        )
+        .unwrap();
+        assert_eq!(beta.short_label(), "0.0.1 beta (42992d0)");
         // A build nobody told what it is: its package's version, and that it is a developer's.
         let development = Identity::development("0.0.0");
         assert!(!development.stamped);
@@ -256,6 +280,7 @@ mod tests {
             version_line("planner", &development),
             "planner 0.0.0 (development build)"
         );
+        assert_eq!(development.short_label(), "0.0.0 dev");
         assert_eq!(
             Identity::development("not a version").version.to_string(),
             "0"

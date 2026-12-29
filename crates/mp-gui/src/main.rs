@@ -254,6 +254,13 @@ const BYLINE: &str = "by David Buzz";
 /// What the byline says when the pointer is over it (the owner's words, 2026-10-04).
 const BYLINE_TIP: &str = ".. and with thanks to the OG Michael Oborne";
 
+/// The window's title: the product name followed by the running build's identity (version,
+/// channel, commit and build date, or development build), keeping `PRODUCT_NAME` at the front so
+/// `tools/gui-test.sh` matches our window by `WINDOW_TITLE`.
+fn window_title(build: &mp_update::identity::Identity) -> String {
+    mp_update::identity::version_line(PRODUCT_NAME, build)
+}
+
 /// What the status line says at the start of a visit that left logs unread (web/www/storage.js):
 /// they are still in the browser's storage, only not loaded.
 fn left_in_page_note(left: mp_os::fs::LeftInPage) -> String {
@@ -4714,6 +4721,10 @@ impl Render for MissionPlanner {
             .cut_off
             .text_at(web_time::Instant::now())
             .map(ToOwned::to_owned);
+        let short_version = self.help.build().short_label();
+        let full_version = window_title(self.help.build());
+        facts::record("header.version.drawn", &short_version);
+        facts::record("window.title", &full_version);
         let root = probe::measured("root", div())
             .relative()
             .flex()
@@ -4793,23 +4804,47 @@ impl Render for MissionPlanner {
                                     .flex()
                                     .flex_col()
                                     .pb_2()
-                                                                        .child(div().text_xl().child(PRODUCT_NAME))
-                                    // The byline, and Mission Planner's author when the pointer
-                                    // is over it (the owner, 2026-10-04).
+                                    .child(div().text_xl().child(PRODUCT_NAME))
+                                    // The byline (with Mission Planner's author on hover; the
+                                    // owner, 2026-10-04) beside the running build's short version
+                                    // (with full build identity on hover).
                                     .child(
                                         div()
-                                            .id("header-byline")
-                                            .text_xs()
-                                            .text_color(rgb(theme::DIM))
-                                            .child(BYLINE)
-                                            .tooltip(|_window, cx| -> gpui::AnyView {
-                                                cx.new(|_| {
-                                                    config::rover_tuning::Tip(SharedString::from(
-                                                        BYLINE_TIP,
-                                                    ))
-                                                })
-                                                .into()
-                                            }),
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .id("header-byline")
+                                                    .text_xs()
+                                                    .text_color(rgb(theme::DIM))
+                                                    .child(BYLINE)
+                                                    .tooltip(|_window, cx| -> gpui::AnyView {
+                                                        cx.new(|_| {
+                                                            config::rover_tuning::Tip(
+                                                                SharedString::from(BYLINE_TIP),
+                                                            )
+                                                        })
+                                                        .into()
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("header-version")
+                                                    .text_xs()
+                                                    .text_color(rgb(theme::TEXT))
+                                                    .child(short_version)
+                                                    .tooltip(move |_window, cx| -> gpui::AnyView {
+                                                        cx.new(|_| {
+                                                            config::rover_tuning::Tip(
+                                                                SharedString::from(
+                                                                    full_version.clone(),
+                                                                ),
+                                                            )
+                                                        })
+                                                        .into()
+                                                    }),
+                                            ),
                                     ),
                             )
                             .child(self.tabs(cx))
@@ -5312,10 +5347,11 @@ fn main() {
             }
             None => Bounds::centered(None, size(px(width), px(height)), cx),
         };
+        let title = window_title(&mp_update::identity::this_build());
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
-                                title: Some(SharedString::from(PRODUCT_NAME)),
+                title: Some(SharedString::from(title)),
                 ..Default::default()
             }),
             ..Default::default()
@@ -5426,6 +5462,23 @@ mod tests {
             runner.contains(&format!("WINDOW_TITLE=\"{}\"", super::PRODUCT_NAME)),
             "the runner looks for the window by another title"
         );
+        let beta = mp_update::identity::Identity::from_values(
+            Some("0.0.1"),
+            Some("89e71ed2851dfb9da0be6328c567df5e23f4a34d"),
+            Some("beta"),
+            Some("2026-11-18T11:42:11Z"),
+        )
+        .unwrap();
+        let beta_title = super::window_title(&beta);
+        assert!(beta_title.starts_with(super::PRODUCT_NAME), "{beta_title}");
+        assert_eq!(
+            beta_title,
+            "MissionPlannerRust 0.0.1 (beta, commit 89e71ed2851d, built 2026-11-18T11:42:11Z)"
+        );
+        let dev = mp_update::identity::Identity::development("0.0.0");
+        let dev_title = super::window_title(&dev);
+        assert!(dev_title.starts_with(super::PRODUCT_NAME), "{dev_title}");
+        assert_eq!(dev_title, "MissionPlannerRust 0.0.0 (development build)");
     }
 
     /// The connect-time fetch runs unless the whole announced table is held: nothing held and
